@@ -7,3 +7,4 @@ uvicorn[standard]>=0.30
 # Used by notebooks/04_rag_pipeline.ipynb but missing from the root file.
 rank_bm25>=0.2.2
 pyarrow>=15
+rapidfuzz>=3.0
