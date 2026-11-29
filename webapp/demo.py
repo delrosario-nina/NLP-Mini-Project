@@ -22,8 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from dish_groups import version_facts  # noqa: E402
-from retrieval import Assets, _steps, _servings_text  # noqa: E402
+from retrieval import Assets, _steps, _servings_text, recipe_facts as version_facts  # noqa: E402
 
 # Demo-only substitution ideas, copied from examples/demo_answer.py. These are
 # illustrative, not learned from the dataset.

@@ -23,12 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from dish_groups import (  # noqa: E402
-    normalize_name,
-    version_facts,
-    version_positions,
-)
-from retrieval import Assets  # noqa: E402
+from retrieval import Assets, recipe_facts as version_facts, version_cards  # noqa: E402
 
 LLM_MODEL = "llama3.2:3b"
 SEED = 42
@@ -60,9 +55,9 @@ def _context_block(assets: Assets, pos: int, query_canon: Sequence[str], label: 
     row = assets.df.iloc[pos]
     hint = ""
     if GIVE_MATCH_HINTS:
-        have = set(query_canon)
-        matched = [item for item in row["canon_list"] if item in have]
-        missing = [item for item in row["canon_list"] if item not in have]
+        facts = version_facts(row, query_canon)
+        matched = facts["matched"]
+        missing = facts["missing"]
         hint = (
             f"\nMatched ingredients (the user has): {', '.join(matched) or 'none'}"
             f"\nMissing ingredients: {', '.join(missing) or 'none'}"
@@ -189,22 +184,23 @@ def _context_prompt(
     )
 
 
-def _versions_note(assets: Assets, top_pos: int | None, pantry: Sequence[str]) -> str:
+def _versions_note(
+    assets: Assets,
+    top_pos: int | None,
+    pantry: Sequence[str],
+    allowed_positions: Sequence[int] | None = None,
+) -> str:
     """Tell the model when the top dish exists in several versions."""
     if top_pos is None:
         return ""
-    row = assets.df.iloc[top_pos]
-    group = assets.groups.get(normalize_name(row["recipe_name"]))
-    if group is None or len(group.rows) < 2:
-        return ""
-    positions = version_positions(group, assets.df, pantry, max_versions=4)
-    others = [pos for pos in positions if pos != top_pos][:3]
-    if not others:
+    versions = version_cards(
+        assets, top_pos, pantry, limit=3, allowed_positions=allowed_positions
+    )
+    if not versions:
         return ""
     names = ", ".join(
-        f"'{version_facts(assets.df.iloc[pos], pantry)['name']}' "
-        f"(~{version_facts(assets.df.iloc[pos], pantry)['display_time']})"
-        for pos in others
+        f"'{version['name']}' (~{version['time']})"
+        for version in versions
     )
     return (
         "The recommended dish also has these other versions in the dataset: "
@@ -220,6 +216,7 @@ def build_chat_messages(
     turns: Sequence[dict],
     focus_row: int | None = None,
     constraints: dict | None = None,
+    allowed_positions: Sequence[int] | None = None,
 ) -> list[dict]:
     """Multi-turn prompt: pantry context first, then the real conversation.
 
@@ -243,7 +240,7 @@ def build_chat_messages(
         extra_rows=(focus_row,) if focus_row is not None else (),
     )
     top_pos = hits[0][0] if hits else None
-    versions_note = _versions_note(assets, top_pos, query_canon)
+    versions_note = _versions_note(assets, top_pos, query_canon, allowed_positions)
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if not prior:
