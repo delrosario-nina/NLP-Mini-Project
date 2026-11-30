@@ -254,14 +254,20 @@ function selectConversation(id) {
 }
 
 function deleteConversation(id) {
+  const wasActive = state.activeId === id;
   state.conversations = state.conversations.filter((conversation) => conversation.id !== id);
-  if (state.activeId === id) {
+  if (wasActive) {
     state.activeId = state.conversations.length ? state.conversations[0].id : null;
+    // The open recipe (if any) belongs to the deleted chat; close it so no
+    // stale card or panel outlives its conversation.
+    state.openRecipe = null;
+    setView("closed");
   }
   saveStore();
   renderConversations();
   renderChat();
   scrollToBottom(true);
+  updateHeader();
 }
 
 function renderConversations() {
@@ -431,6 +437,11 @@ function updateHeader() {
   $("#chat-sub").textContent = conversation && conversation.pantry
     ? `Pantry · ${conversation.pantry}`
     : "Filipino recipe assistant";
+  const deleteButton = $("#delete-chat");
+  deleteButton.disabled = !conversation;
+  deleteButton.title = conversation
+    ? `Delete "${conversation.title}"`
+    : "Nothing to delete";
 }
 
 function renderStarters() {
@@ -906,6 +917,11 @@ function init() {
     }
     const item = event.target.closest("[data-conv]");
     if (item) selectConversation(item.dataset.conv);
+  });
+
+  $("#delete-chat").addEventListener("click", () => {
+    const conversation = activeConversation();
+    if (conversation) deleteConversation(conversation.id);
   });
 
   $("#messages").addEventListener("click", (event) => {
