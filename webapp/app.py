@@ -109,10 +109,14 @@ def health(fresh: bool = False):
 def api_search(body: SearchIn):
     assets = assets_or_503()
     hits, canon, unmapped = retrieval.search(assets, body.query, body.method, body.k)
+    _, corrections, _ = retrieval.resolve_query(body.query, assets.lookup)
     return {
         "method": body.method,
         "normalized": canon,
+        "corrections": corrections,
         "unmapped": unmapped,
+        "no_match": not bool(hits),
+        "reason": "No recipe matched the recognized ingredients." if not hits else None,
         "recipes": retrieval.summarize_hits(assets, hits, canon),
     }
 
@@ -138,6 +142,10 @@ def api_chat(body: ChatIn):
     user_texts = [turn["content"] for turn in turns if turn["role"] == "user"]
     pantry_texts = [body.pantry] + [text for text in user_texts[1:] if text != body.pantry]
     pantry_canon, pantry_unmapped = retrieval.accumulate_pantry(assets.lookup, pantry_texts)
+    corrections = {}
+    for text in pantry_texts:
+        _, found_corrections, _ = retrieval.resolve_query(text, assets.lookup)
+        corrections.update(found_corrections)
     constraints = retrieval.merge_constraints(assets.lookup, pantry_texts)
     pantry_expanded = retrieval.expand_pantry(assets, pantry_canon)
 
@@ -158,39 +166,54 @@ def api_chat(body: ChatIn):
 
     search_text = retrieval.retrieval_query(body.pantry, last_user, assets.lookup)
 
-    # Retrieve a wider candidate pool, then apply diet/time/allergen filters on
-    # top. A stated dish type is stronger than a filter: it defines the
-    # candidate universe (soup names only, novelty excluded), because "soup"
-    # lives in recipe names that BM25 never sees and hybrid fusion can drown
-    # an otherwise perfect dense match.
+    # Apply diet, total-time, and dish-type masks before retrieval ranking.
     category_universe = None
     if constraints["category"]:
         category_universe = retrieval.category_positions(assets.df, constraints["category"])
+    filter_positions = None
+    if constraints["diet"] or constraints["max_minutes"] is not None:
+        filter_positions = retrieval.mask_positions(
+            retrieval.build_mask(
+                assets.df,
+                diet=constraints["diet"],
+                max_minutes=constraints["max_minutes"],
+            )
+        )
+    if category_universe is not None:
+        if filter_positions is None:
+            filter_positions = category_universe
+        else:
+            allowed = set(filter_positions)
+            filter_positions = [pos for pos in category_universe if pos in allowed]
 
-    if constraints["diet"]:
-        pool_k = 24
-    elif (
-        constraints["max_minutes"] is not None
-        or constraints["category"]
-        or constraints["allergens"]
-    ):
-        pool_k = 12
-    else:
-        pool_k = body.k
+    pool_k = min(30, len(assets.df))
     hits, _, _ = retrieval.search(
         assets, search_text, body.method, pool_k,
-        restrict_positions=category_universe,
+        restrict_positions=filter_positions,
     )
     hits, constraint_report = retrieval.apply_constraints(assets, hits, pantry_expanded, constraints)
-    # Retrieval picks the candidates; pantry fit decides which is shown first
-    # (most matched, fewest missing, fastest â€” the user's exact expectation).
+    # Prefer candidates using pantry ingredients beyond staples, then minimize
+    # missing ingredients and use retrieval score as a later tie-breaker.
     hits = retrieval.rank_by_pantry_fit(assets, hits, pantry_expanded)[: body.k]
 
     recipes = retrieval.summarize_hits(assets, hits, pantry_expanded)
     versions = (
-        retrieval.version_cards(assets, hits[0][0], pantry_expanded) if hits else []
+        retrieval.version_cards(
+            assets, hits[0][0], pantry_expanded,
+            allowed_positions=filter_positions,
+        )
+        if hits else []
     )
     more_count = max(0, len(hits) - 1)
+    if not hits:
+        if filter_positions is not None and not filter_positions:
+            no_match_reason = "No recipes pass the selected diet, time, or dish-type filters."
+        elif not pantry_canon:
+            no_match_reason = "No pantry ingredients were recognized."
+        else:
+            no_match_reason = "No recipe matched the recognized ingredients and selected filters."
+    else:
+        no_match_reason = None
 
     # How honestly the answer must speak: retrieval always returns SOMETHING,
     # so a dish that shares nothing with the pantry must be offered as the
@@ -220,15 +243,32 @@ def api_chat(body: ChatIn):
     )
     meta = {
         "normalized": pantry_canon,
+        "corrections": corrections,
         "unmapped": pantry_unmapped,
         "recipes": recipes,
         "versions": versions,
         "constraints": constraint_report,
         "more_count": more_count,
         "method": body.method,
+        "no_match": not bool(hits),
+        "reason": no_match_reason,
     }
 
     def stream():
+        if not hits:
+            yield demo.sse("meta", {**meta, "mode": "demo"})
+            if filter_positions is not None and not filter_positions:
+                text = "No recipes pass the selected diet, time, or dish-type filters."
+            elif not pantry_canon:
+                text = "I couldn't identify any pantry ingredients. Try naming ingredients such as tofu, chicken, or tomatoes."
+            else:
+                text = "I couldn't find a recipe matching those ingredients and filters. Try adding an ingredient or relaxing a filter."
+            for piece in demo.chunk_text(text):
+                yield demo.sse("token", {"text": piece})
+                time.sleep(0.012)
+            yield demo.sse("done", {"mode": "demo", "ok": True})
+            return
+
         if not use_llm:
             yield demo.sse("meta", {**meta, "mode": "demo"})
             if is_followup and not updated:

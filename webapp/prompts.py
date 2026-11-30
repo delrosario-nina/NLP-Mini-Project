@@ -23,12 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from dish_groups import (  # noqa: E402
-    normalize_name,
-    version_facts,
-    version_positions,
-)
-from retrieval import Assets  # noqa: E402
+from retrieval import Assets, recipe_facts as version_facts, version_cards  # noqa: E402
 
 LLM_MODEL = "llama3.2:3b"
 SEED = 42
@@ -42,6 +37,7 @@ class LLMUnavailable(RuntimeError):
 SYSTEM_PROMPT = (
     "You are a Filipino recipe assistant. "
     "Use ONLY the recipes provided in the context. "
+    "Assume the user ONLY has the ingredients they explicitly listed—never assume they have other ingredients on hand. "
     "Do not invent ingredients, quantities, cooking times, or steps that are not in the context. "
     "A substitute must be a DIFFERENT ingredient the user could reasonably have; "
     "never name the missing ingredient as its own substitute. "
@@ -59,16 +55,18 @@ def _context_block(assets: Assets, pos: int, query_canon: Sequence[str], label: 
     """One recipe as prompt context, with deterministic match hints."""
     row = assets.df.iloc[pos]
     hint = ""
+    time_txt = str(row.get("total_time", "")).strip() or "not stated"
     if GIVE_MATCH_HINTS:
-        have = set(query_canon)
-        matched = [item for item in row["canon_list"] if item in have]
-        missing = [item for item in row["canon_list"] if item not in have]
+        facts = version_facts(row, query_canon)
+        matched = facts["matched"]
+        missing = facts["missing"]
         hint = (
             f"\nMatched ingredients (the user has): {', '.join(matched) or 'none'}"
             f"\nMissing ingredients: {', '.join(missing) or 'none'}"
         )
     return (
         f"{label} {row['recipe_name']}\n"
+        f"Total time: {time_txt}\n"
         f"Ingredients: {row['ingredients']}{hint}\n"
         f"Instructions: {str(row['instructions'])[:max_chars]}"
     )
@@ -195,22 +193,23 @@ def _context_prompt(
     )
 
 
-def _versions_note(assets: Assets, top_pos: int | None, pantry: Sequence[str]) -> str:
+def _versions_note(
+    assets: Assets,
+    top_pos: int | None,
+    pantry: Sequence[str],
+    allowed_positions: Sequence[int] | None = None,
+) -> str:
     """Tell the model when the top dish exists in several versions."""
     if top_pos is None:
         return ""
-    row = assets.df.iloc[top_pos]
-    group = assets.groups.get(normalize_name(row["recipe_name"]))
-    if group is None or len(group.rows) < 2:
-        return ""
-    positions = version_positions(group, assets.df, pantry, max_versions=4)
-    others = [pos for pos in positions if pos != top_pos][:3]
-    if not others:
+    versions = version_cards(
+        assets, top_pos, pantry, limit=3, allowed_positions=allowed_positions
+    )
+    if not versions:
         return ""
     names = ", ".join(
-        f"'{version_facts(assets.df.iloc[pos], pantry)['name']}' "
-        f"(~{version_facts(assets.df.iloc[pos], pantry)['display_time']})"
-        for pos in others
+        f"'{version['name']}' (~{version['time']})"
+        for version in versions
     )
     return (
         "The recommended dish also has these other versions in the dataset: "
@@ -341,7 +340,7 @@ def generate(messages: list[dict]) -> Iterator[str]:
             model=LLM_MODEL,
             messages=messages,
             stream=True,
-            options={"temperature": 0, "seed": SEED, "num_predict": 500},
+            options={"temperature": 0, "seed": SEED, "num_predict": 750},
         ):
             piece = (chunk.get("message") or {}).get("content") or ""
             if piece:
