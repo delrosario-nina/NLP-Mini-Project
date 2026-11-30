@@ -24,6 +24,7 @@ from query_understanding import (  # noqa: E402
     parse_constraints,
     rank_by_pantry_fit,
     classify_match,
+    detect_strict_pantry,
 )
 
 import pandas as pd  # noqa: E402
@@ -271,6 +272,19 @@ class QueryUnderstandingTestCase(unittest.TestCase):
         self.assertEqual(classify_match(self.df.iloc[0], ["garlic"]), "partial")
         # Nothing in common -> none, and the answer must say so.
         self.assertEqual(classify_match(self.df.iloc[0], ["tilapia"]), "none")
+
+    def test_strict_pantry_detection_is_separate_from_match_quality(self):
+        for text in (
+            "I only have egg",
+            "yun lang ang itlog",
+            "wala nang iba",
+        ):
+            self.assertTrue(detect_strict_pantry(text))
+        self.assertEqual(
+            classify_match(self.df.iloc[0], ["pork_belly", "garlic"]),
+            "match",
+        )
+        self.assertFalse(detect_strict_pantry("I have egg and might add pork"))
 
     def test_rank_demotes_novelty_recipes_on_ties(self):
         pantry = ["tomato"]

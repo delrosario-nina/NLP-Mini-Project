@@ -38,7 +38,13 @@ if str(HERE) not in sys.path:
 import demo  # noqa: E402
 import prompts  # noqa: E402
 import retrieval  # noqa: E402
-from query_understanding import classify_match  # noqa: E402
+from pantry_adapt import (  # noqa: E402
+    build_adapted_card,
+    get_staples,
+    rank_cookability,
+    validate_adapted_output,
+)
+from query_understanding import classify_match, detect_strict_pantry  # noqa: E402
 
 STATIC = HERE / "static"
 
@@ -80,6 +86,9 @@ class ChatIn(BaseModel):
     mode: Mode = "auto"
     focus_row: int | None = Field(default=None, ge=0)
     k: int = Field(default=retrieval.TOP_K, ge=1, le=10)
+    include_pepper: bool = False
+    include_sugar: bool = False
+    extra_staples: list[str] = Field(default_factory=list, max_length=20)
 
 
 def assets_or_503():
@@ -92,6 +101,67 @@ def assets_or_503():
     return assets
 
 
+def generate_validated_answer(
+    messages: list[dict],
+    card: dict,
+    pantry: list[str],
+    staples: set[str],
+    lookup: dict,
+    fallback: str,
+) -> tuple[str, str, str | None]:
+    """Generate, validate, retry once, then return the trusted demo fallback."""
+    providers = [False]
+    if prompts.cloud_configured() and prompts.local_fallback_configured():
+        providers.append(True)
+    provider_fallback = None
+
+    for local_fallback in providers:
+        for attempt in range(2):
+            try:
+                generated = "".join(
+                    prompts.generate(messages, local_fallback=local_fallback)
+                )
+            except prompts.LLMUnavailable:
+                if not local_fallback and len(providers) > 1:
+                    provider_fallback = "local"
+                    break
+                return fallback, "fell_back", "demo"
+
+            rendered, shape_valid = prompts.render_adapted_answer(generated, card)
+            passed, _ = validate_adapted_output(
+                rendered,
+                card,
+                pantry,
+                staples=staples,
+                lookup=lookup,
+            )
+            if shape_valid and passed:
+                validation = "retried" if attempt else "passed"
+                return rendered, validation, provider_fallback
+        else:
+            return fallback, "fell_back", "demo"
+
+    return fallback, "fell_back", "demo"
+
+
+def generate_unvalidated_answer(
+    messages: list[dict],
+    fallback: str,
+) -> tuple[str, str | None]:
+    """Keep none-tier wording intact while falling back safely on provider errors."""
+    try:
+        return "".join(prompts.generate(messages)), None
+    except prompts.LLMUnavailable:
+        if prompts.cloud_configured() and prompts.local_fallback_configured():
+            try:
+                return "".join(
+                    prompts.generate(messages, local_fallback=True)
+                ), "local"
+            except prompts.LLMUnavailable:
+                return fallback, "demo"
+        return fallback, "demo"
+
+
 @app.get("/api/health")
 def health(fresh: bool = False):
     assets = app.state.assets
@@ -100,7 +170,7 @@ def health(fresh: bool = False):
         "error": app.state.error,
         "recipes": len(assets.df) if assets is not None else 0,
         "ollama": prompts.ollama_info(force=fresh),
-        "llm_model": prompts.LLM_MODEL,
+        "llm_model": prompts.llm_model(),
         "embed_model": retrieval.EMBED_MODEL,
     }
 
@@ -196,6 +266,29 @@ def api_chat(body: ChatIn):
     # missing ingredients and use retrieval score as a later tie-breaker.
     hits = retrieval.rank_by_pantry_fit(assets, hits, pantry_expanded)[: body.k]
 
+    # Separate the match-quality tier from cookability. Cookability ranking
+    # happens only after retrieval and constraint filtering.
+    strict = detect_strict_pantry(pantry_texts)
+    staples = get_staples(
+        include_pepper=body.include_pepper,
+        include_sugar=body.include_sugar,
+        extra=body.extra_staples,
+        allergens=constraints.get("allergens", ()),
+    )
+    ranked_cards = rank_cookability(
+        [(assets.df.iloc[pos], score) for pos, score in hits],
+        pantry_expanded,
+        strict=strict,
+        staples=staples,
+        allergens=constraints.get("allergens", ()),
+        parents=assets.parents,
+    )
+    if ranked_cards:
+        hits = [
+            (int(item["row"].name), item["score"])
+            for item in ranked_cards
+        ]
+
     recipes = retrieval.summarize_hits(assets, hits, pantry_expanded)
     versions = (
         retrieval.version_cards(
@@ -218,14 +311,16 @@ def api_chat(body: ChatIn):
     # How honestly the answer must speak: retrieval always returns SOMETHING,
     # so a dish that shares nothing with the pantry must be offered as the
     # closest alternative, not presented as a confident recommendation.
-    match_tier = (
+    match_quality = (
         classify_match(assets.df.iloc[hits[0][0]], pantry_expanded) if hits else "none"
     )
-    constraint_report["match"] = match_tier
+    constraint_report["match"] = match_quality
+    constraint_report["match_quality"] = match_quality
+    constraint_report["strict"] = strict
 
     # When nothing canonicalized, the honest message should NAME what the
     # system did not recognize instead of a vague "those ingredients".
-    if match_tier == "none" and not pantry_unmapped:
+    if match_quality == "none" and not pantry_unmapped:
         _, raw_unmapped = retrieval.parse_query(search_text, assets.lookup)
         pantry_unmapped = [t for t in raw_unmapped if len(t) > 2]
 
@@ -237,9 +332,40 @@ def api_chat(body: ChatIn):
     if later:
         pantry_display += f" (also mentioned later: {', '.join(later)})"
 
+    adapted_card = None
+    cookability_tier = None
+    if hits:
+        top_row = assets.df.iloc[hits[0][0]]
+        adapted_card = build_adapted_card(
+            top_row,
+            pantry_expanded,
+            lookup=assets.lookup,
+            staples=staples,
+            allergens=constraints.get("allergens", ()),
+            parents=assets.parents,
+            strict=strict,
+        )
+        cookability_tier = adapted_card["cookability_tier"]
+        constraint_report["cookability_tier"] = cookability_tier
+
     info = prompts.ollama_info()
+    requires_simple_fallback = bool(
+        adapted_card and adapted_card.get("unsupported_steps")
+    )
     use_llm = body.mode == "llm" or (
-        body.mode == "auto" and info["available"] and info["has_model"]
+        body.mode == "auto"
+        and (
+            prompts.cloud_configured()
+            or (info["available"] and info["has_model"])
+        )
+    )
+    use_llm = use_llm and not requires_simple_fallback
+    demo_provider_fallback = (
+        "demo"
+        if body.mode == "auto"
+        and not prompts.cloud_configured()
+        and (not info["available"] or not info["has_model"])
+        else None
     )
     meta = {
         "normalized": pantry_canon,
@@ -252,6 +378,11 @@ def api_chat(body: ChatIn):
         "method": body.method,
         "no_match": not bool(hits),
         "reason": no_match_reason,
+        "match_quality": match_quality,
+        "cookability_tier": cookability_tier,
+        "strict": strict,
+        "model": info.get("model") or None,
+        "provider": info.get("provider"),
     }
 
     def stream():
@@ -266,7 +397,10 @@ def api_chat(body: ChatIn):
             for piece in demo.chunk_text(text):
                 yield demo.sse("token", {"text": piece})
                 time.sleep(0.012)
-            yield demo.sse("done", {"mode": "demo", "ok": True})
+            yield demo.sse("done", {
+                "mode": "demo", "ok": True, "validation": "passed",
+                "provider_fallback": None,
+            })
             return
 
         if not use_llm:
@@ -284,39 +418,22 @@ def api_chat(body: ChatIn):
                     assets, hits, pantry_expanded,
                     constraints=constraint_report, more_count=more_count,
                     pantry_additions=last_additions if updated else (),
-                    match_tier=match_tier, unmapped=pantry_unmapped,
+                    match_tier=match_quality, unmapped=pantry_unmapped,
+                    strict=strict,
+                    staples=staples,
+                    lookup=assets.lookup,
+                    allergens=constraints.get("allergens", ()),
                 )
             for piece in demo.chunk_text(text):
                 yield demo.sse("token", {"text": piece})
                 time.sleep(0.012)
-            yield demo.sse("done", {"mode": "demo", "ok": True})
+            yield demo.sse("done", {
+                "mode": "demo", "ok": True, "validation": "passed",
+                "provider_fallback": demo_provider_fallback,
+            })
             return
 
-        yield demo.sse("meta", {**meta, "mode": "llm"})
-        if not info["available"]:
-            yield demo.sse(
-                "error",
-                {
-                    "message": (
-                        f"Ollama is not reachable at {info['host']}. "
-                        "Start it with 'ollama serve' and try again."
-                    )
-                },
-            )
-            yield demo.sse("done", {"mode": "llm", "ok": False})
-            return
-        if not info["has_model"]:
-            yield demo.sse(
-                "error",
-                {
-                    "message": (
-                        f"Ollama is running, but {prompts.LLM_MODEL} is not pulled. "
-                        f"Run: ollama pull {prompts.LLM_MODEL}"
-                    )
-                },
-            )
-            yield demo.sse("done", {"mode": "llm", "ok": False})
-            return
+        yield demo.sse("meta", {**meta, "mode": "llm", "status": "thinking"})
 
         try:
             messages = prompts.build_chat_messages(
@@ -327,16 +444,60 @@ def api_chat(body: ChatIn):
                 turns,
                 focus_row=focus_row,
                 constraints=constraint_report,
-                match_tier=match_tier,
+                match_tier=match_quality,
                 unmapped=pantry_unmapped,
+                adapted_card=adapted_card if match_quality != "none" else None,
+                staples=sorted(staples),
             )
-            for piece in prompts.generate(messages):
+            fallback = demo.demo_answer(
+                assets,
+                hits,
+                pantry_expanded,
+                constraints=constraint_report,
+                more_count=more_count,
+                match_tier=match_quality,
+                unmapped=pantry_unmapped,
+                strict=strict,
+                staples=staples,
+                lookup=assets.lookup,
+                allergens=constraints.get("allergens", ()),
+            )
+            if adapted_card is not None and match_quality != "none":
+                generated, validation, provider_fallback = generate_validated_answer(
+                    messages,
+                    adapted_card,
+                    pantry_expanded,
+                    staples,
+                    assets.lookup,
+                    fallback,
+                )
+            else:
+                generated, provider_fallback = generate_unvalidated_answer(
+                    messages,
+                    fallback,
+                )
+                validation = "fell_back" if provider_fallback == "demo" else "passed"
+            for piece in demo.chunk_text(generated):
                 yield demo.sse("token", {"text": piece})
+                time.sleep(0.012)
         except (prompts.LLMUnavailable, ValueError) as exc:
             yield demo.sse("error", {"message": str(exc)})
-            yield demo.sse("done", {"mode": "llm", "ok": False})
+            yield demo.sse("done", {
+                "mode": "demo", "ok": False, "validation": "fell_back",
+                "provider_fallback": "demo",
+            })
             return
-        yield demo.sse("done", {"mode": "llm", "ok": True})
+        yield demo.sse("done", {
+            "mode": "demo" if provider_fallback == "demo" else "llm",
+            "ok": True,
+            "validation": validation,
+            "provider_fallback": provider_fallback,
+            "model": (
+                prompts.llm_model(local_fallback=provider_fallback == "local")
+                if provider_fallback != "demo"
+                else None
+            ),
+        })
 
     return StreamingResponse(
         stream(),

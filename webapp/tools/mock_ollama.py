@@ -5,7 +5,7 @@ HOW TO USE
         python webapp/tools/mock_ollama.py --port 11435
 
     Terminal 2 (PowerShell):
-        $env:OLLAMA_HOST = "http://localhost:11435"
+        $env:LUTONG_LLM_HOST = "http://localhost:11435"
         uvicorn app:app --app-dir webapp --reload --port 8000
 
     The health pill should read "Ollama ready" and LLM mode will stream a
@@ -19,11 +19,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-MODEL = "llama3.2:3b"
+MODEL = os.environ.get(
+    "MOCK_OLLAMA_MODEL",
+    os.environ.get("LUTONG_LLM_MODEL", "mock:latest"),
+)
 
 FALLBACK = """MOCK OLLAMA — no real model is running.
 
@@ -44,6 +48,36 @@ def answer_for(payload: dict) -> str:
         for message in messages
         if message.get("role") == "user"
     )
+
+    if "RETURN_BAD_INGREDIENT" in prompt and "[NAME]" not in prompt:
+        return "1. Add shrimp.\n2. Cook it gently."
+
+    card_match = re.search(r"(?m)^\[NAME\]\s*(.+)$", prompt)
+    if card_match:
+        dish_name = card_match.group(1).strip()
+        use_match = re.search(r"(?m)^\[USE\]\s*(.+)$", prompt)
+        steps_match = re.search(r"(?is)\[STEPS\]\s*(.*?)(?=\[CHANGED\]|$)", prompt)
+        use_line = use_match.group(1).strip() if use_match else "pantry staples"
+        fixed_steps = []
+        if steps_match:
+            fixed_steps = re.findall(r"(?m)^\s*\d+[.)]\s*(.+)$", steps_match.group(1))
+        if "RETURN_BAD_INGREDIENT" in prompt and fixed_steps:
+            fixed_steps[0] = "Add shrimp and cook gently."
+        lines = [
+            f"[NAME] {dish_name}",
+            f"[USE] {use_line}",
+            "[STEPS]",
+            *(
+                f"{number}. {step}"
+                for number, step in enumerate(fixed_steps, start=1)
+            ),
+            "[CHANGED] mocked code-owned adaptation note",
+        ]
+        if re.search(r"(?m)^\[UPGRADE\]\s*Next time", prompt):
+            upgrade = re.search(r"(?m)^\[UPGRADE\]\s*(.+)$", prompt)
+            if upgrade:
+                lines.append("[UPGRADE] " + upgrade.group(1).strip())
+        return "\n".join(lines)
 
     match = re.search(r"\[Primary recipe\]\s*(.+)", prompt) or re.search(
         r"\[Recipe 1\]\s*(.+)", prompt
@@ -68,8 +102,23 @@ def chunks(text: str, size: int = 10):
         yield text[start : start + size]
 
 
+def scenario_status(scenario: str) -> int | None:
+    """Return the HTTP outcome simulated by a CLI scenario."""
+    return {
+        "unauthorized": 401,
+        "rate_limit": 429,
+        "timeout": None,
+        "bad": 200,
+        "good": 200,
+    }.get(scenario, 500)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    scenario = "good"
+    require_auth = False
+    auth_key = ""
+    timeout_delay = 60.0
 
     def log_message(self, fmt, *args):  # keep the console quiet
         return
@@ -83,6 +132,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):  # noqa: N802 (http.server naming)
+        if self._auth_error():
+            return
         if self.path.startswith("/api/tags"):
             self._json(
                 {
@@ -115,6 +166,25 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "not found"}, status=404)
             return
 
+        if self._auth_error():
+            return
+        status = scenario_status(self.scenario)
+        if status == 401:
+            self._json({"error": "unauthorized"}, status=status)
+            return
+        if status == 429:
+            self._json({"error": "usage limit"}, status=status)
+            return
+        if self.scenario == "timeout":
+            time.sleep(self.timeout_delay)
+            return
+
+        if self.scenario == "bad":
+            messages = payload.get("messages") or []
+            if messages:
+                messages[-1]["content"] = str(messages[-1].get("content", "")) + "\nRETURN_BAD_INGREDIENT"
+                payload["messages"] = messages
+
         text = answer_for(payload)
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
@@ -142,16 +212,37 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write((json.dumps(final) + "\n").encode("utf-8"))
         self.wfile.flush()
 
+    def _auth_error(self):
+        if not self.require_auth:
+            return False
+        expected = f"Bearer {self.auth_key}"
+        if self.headers.get("Authorization") == expected:
+            return False
+        self._json({"error": "unauthorized"}, status=401)
+        return True
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fake Ollama server for UI testing.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=11435)
+    parser.add_argument(
+        "--scenario",
+        choices=("good", "bad", "unauthorized", "rate_limit", "timeout"),
+        default="good",
+    )
+    parser.add_argument("--require-auth", action="store_true")
+    parser.add_argument("--auth-key", default="mock-cloud-key")
+    parser.add_argument("--timeout-delay", type=float, default=60.0)
     args = parser.parse_args()
 
+    Handler.scenario = args.scenario
+    Handler.require_auth = args.require_auth
+    Handler.auth_key = args.auth_key
+    Handler.timeout_delay = args.timeout_delay
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"Mock Ollama listening on http://{args.host}:{args.port}")
-    print(f'Now run:  $env:OLLAMA_HOST = "http://{args.host}:{args.port}"')
+    print(f'Now run:  $env:LUTONG_LLM_HOST = "http://{args.host}:{args.port}"')
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()

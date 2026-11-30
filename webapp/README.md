@@ -1,21 +1,22 @@
 # Web interface — Lutong Bahay
 
-A local, chat-first web UI for the Pinoy Recipe RAG pipeline. It lives entirely in
-`webapp/`, so it does not modify any tracked file outside this folder.
+A chat-first web UI for the Pinoy Recipe RAG pipeline. Request handling lives in
+`webapp/`; deterministic pantry adaptation is shared from `src/`.
 
 ```
 webapp/
 ├─ app.py                 FastAPI entry point (routes + SSE streaming)
 ├─ retrieval.py           parquet -> assets -> hybrid hits -> recipe cards
-├─ prompts.py             hits -> LLM prompt -> streamed answer (Ollama)
+├─ prompts.py             hits -> fixed-card prompt -> validated answer (Ollama)
 ├─ demo.py                deterministic answers + SSE helpers
-├─ requirements.txt       fastapi, uvicorn, rank_bm25, pyarrow
+├─ requirements.txt       FastAPI, uvicorn, python-dotenv, retrieval dependencies
 ├─ static/
 │  ├─ index.html
 │  ├─ styles.css
 │  └─ app.js
 └─ tools/
-   └─ mock_ollama.py      fake Ollama server for testing without Ollama
+   ├─ mock_ollama.py      fake Ollama server for testing without Ollama
+   └─ list_cloud_models.py list names accepted by Ollama Cloud's direct API
 ```
 
 ## Quick start
@@ -33,6 +34,26 @@ uvicorn app:app --app-dir webapp --reload --port 8000
 ```
 
 Open <http://localhost:8000>.
+
+## Ollama configuration
+
+Copy `.env.example` to `.env` and set `OLLAMA_API_KEY` there for Cloud mode.
+The key is loaded by the server only; it is not returned by health/chat routes,
+included in SSE, or printed in errors. Cloud requests always target
+`https://ollama.com` when the key is set. Set `LUTONG_LLM_MODEL` to an exact
+name returned by:
+
+```powershell
+python webapp/tools/list_cloud_models.py
+```
+
+The script calls `GET https://ollama.com/api/tags` and prints only the model
+names. Direct API model names can differ from CLI `:cloud` names, so use the
+returned name as-is. Without `OLLAMA_API_KEY`, the app uses local Ollama at
+`LUTONG_LLM_HOST` (default `http://localhost:11434`) and retains the existing
+local model default. If Cloud fails, configure `OLLAMA_LOCAL_MODEL` and
+optionally `OLLAMA_LOCAL_HOST` for a local fallback; otherwise the app uses its
+deterministic demo answer. `LUTONG_LLM_TIMEOUT` sets the request timeout.
 
 The app reads these local artifacts (already produced by the notebooks):
 
@@ -70,8 +91,8 @@ like notebook 04. The parquet and alias map must exist — run notebooks 01 and
   More appears when the top dish has **other versions** (pork adobo style,
   auto-detected by dish name) or when you click **"Show more recipes"** / ask
   "show me more recipes" in chat.
-- **Recipe cards** — clicking the card opens a rounded modal with the full
-  ingredient list (with quantities) and method, in the spirit of CookWell.
+- **Recipe cards** — clicking the card opens a rounded modal with pantry-owned
+  ingredients and a method reference, without a missing-ingredient shopping list.
 - **Keep chatting while reading** — "Open in side panel" docks the same recipe
   as a right-hand column, so the chat stays usable. Follow-ups sent while a
   recipe is open are focused on that recipe.
@@ -103,8 +124,9 @@ interface share exactly the same tokenisation:
 - `src/dish_groups.py` — version grouping and per-recipe facts
 - `src/alias_map.py` — the canonical ingredient lexicon and parent links
 
-`webapp/rag.py` imports these modules; it does not define its own copy. To try
-the mechanism without the interface:
+The webapp imports these shared modules rather than defining duplicate
+canonicalization and adaptation logic. To try query understanding without the
+interface:
 
 ```powershell
 python examples/query_understanding_demo.py
@@ -118,9 +140,9 @@ The UI always sends `mode: "auto"`, so it works with or without a local model.
 
 | Mode | What happens |
 |---|---|
-| **auto** | Uses Ollama when it is reachable and `llama3.2:3b` is pulled; otherwise falls back to a local demo answer. |
+| **auto** | Uses configured Ollama Cloud or a reachable local model; provider failures fall back to the configured local model, then to the deterministic demo. |
 | **demo** | Deterministic answer built from the retrieved recipes. No model, no network. |
-| **llm** | Always calls Ollama. If it isn't running you get a clear error instead of a 500. |
+| **llm** | Attempts the configured provider, then follows the same local/demo fallback path. |
 
 Retrieval (`/api/search`) never needs Ollama. Only the answer text does. The
 demo path also handles the common follow-ups: fastest option, fewest missing
@@ -141,16 +163,19 @@ Two options, both local:
    python webapp/tools/mock_ollama.py --port 11435
 
    # Terminal 2
-   $env:OLLAMA_HOST = "http://localhost:11435"
+   $env:LUTONG_LLM_HOST = "http://localhost:11435"
+   $env:LUTONG_LLM_MODEL = "mock:latest"
    uvicorn app:app --app-dir webapp --reload --port 8000
    ```
 
    The health pill should read **Ollama ready**. The answer is canned by the
    mock, but the streaming protocol, error handling, and rendering are real.
+   Use `--require-auth --scenario unauthorized`, `--scenario rate_limit`,
+   `--scenario timeout`, or `--scenario bad` to exercise cloud and generation
+   failure handling without contacting Ollama Cloud.
 
-To point the app at a groupmate's Ollama over the network, set `OLLAMA_HOST` to
-her machine, e.g. `http://192.168.1.20:11434`. She must start Ollama with
-`OLLAMA_HOST=0.0.0.0` and allow the port through her firewall.
+For a groupmate's local Ollama, set the app-specific `LUTONG_LLM_HOST` to her
+machine's URL. This avoids inheriting the Ollama CLI's `OLLAMA_HOST` setting.
 
 ## API
 
@@ -158,16 +183,16 @@ her machine, e.g. `http://192.168.1.20:11434`. She must start Ollama with
 |---|---|---|
 | `GET /api/health?fresh=1` | — | assets loaded, recipe count, Ollama host/models (`fresh` skips the 5 s probe cache) |
 | `POST /api/search` | `{query, method, k}` | normalized ingredients + recipe cards |
-| `POST /api/chat` | `{pantry, messages, focus_row?, k?}` | SSE stream: `meta`, `token`, `error`, `done` |
+| `POST /api/chat` | `{pantry, messages, focus_row?, k?}` | SSE stream: `meta`, `token`, `error`, `done`; `done` includes validation and provider fallback state |
 
 `method` is `hybrid`, `overlap`, `bm25`, or `dense` (`/api/search` only). `mode`
 is `auto`, `demo`, or `llm` and is optional on `/api/chat` (defaults to `auto`).
 `messages` is the visible conversation, including the newest user turn; the
 backend swaps the first pantry turn for the retrieval context prompt.
 
-Recipe cards in `meta.recipes` include `name`, `time`, `servings`, `matched`,
-`missing`, `instructions` (steps), and `ingredient_lines` (quantities) for the
-recipe reader.
+Recipe cards in `meta.recipes` retain `matched` and `missing` internally for
+ranking and validation. The UI shows adapted pantry state, not missing-item
+counts or shopping lists.
 
 Example:
 
@@ -183,16 +208,15 @@ curl.exe -s http://localhost:8000/api/chat `
 |---|---|
 | Pill says **setup needed** | Run notebooks 01 and 02, then restart the app. |
 | Pill says **demo mode** | Ollama is not reachable. Start `ollama serve` and click the pill to re-check, or keep using demo answers. |
-| Pill says **model missing** | `ollama pull llama3.2:3b`. |
+| Pill says **model missing** | Check `LUTONG_LLM_MODEL` and use the exact model name returned by the cloud listing script; for local mode, pull the configured local model. |
 | First start is slow | SentenceTransformer + embeddings load once at startup. |
 | Port already in use | Change `--port 8000`. |
 
-## Merge-safety notes
+## Code boundaries
 
-- Everything here is new files under `webapp/`; no existing file was edited.
-- Do not edit the root `README.md`, `requirements.txt`, or `.gitignore` from
-  this branch — keep web docs and dependencies in `webapp/`.
-- `rag.py` is a copy of notebook 04's retrieval logic. If notebook 04 changes,
-  mirror it here (or extract a shared `src/rag.py` in a separate PR).
-- The only coupling to `src/` is `ingredient_utils` (`load_alias_map`,
-  `build_lookup`, `normalize_text`) and `dish_groups.version_facts`.
+- Retrieval algorithms remain in `webapp/retrieval.py`; the BM25, dense, and
+  hybrid paths are unchanged.
+- Pantry steps, coverage, upgrades, and validation are built in
+  `src/pantry_adapt.py` and shared by the webapp and manual demo.
+- SSE event names remain `meta`, `token`, `error`, and `done`; answer tokens
+  are buffered until generation validation completes.

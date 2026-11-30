@@ -22,8 +22,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from dish_groups import ingredient_importance, version_facts  # noqa: E402
+from dish_groups import version_facts  # noqa: E402
 from retrieval import Assets, _steps, _servings_text  # noqa: E402
+from pantry_adapt import (  # noqa: E402
+    build_adapted_card,
+    build_simple_pantry_card,
+    get_staples,
+)
 
 # Demo-only substitution ideas, copied from examples/demo_answer.py. These are
 # illustrative, not learned from the dataset.
@@ -90,6 +95,10 @@ def demo_answer(
     pantry_additions: Sequence[str] = (),
     match_tier: str = "match",
     unmapped: Sequence[str] = (),
+    strict: bool = False,
+    staples: set[str] | None = None,
+    lookup: dict | None = None,
+    allergens: Sequence[str] = (),
 ) -> str:
     """Deterministic answer computed from the top recipe. No model call.
 
@@ -110,6 +119,20 @@ def demo_answer(
     row = assets.df.iloc[hits[0][0]]
     facts = version_facts(row, query_canon)
     unknown = ", ".join(item for item in unmapped if len(item) > 2)[:120]
+    active_staples = staples or get_staples(
+        include_pepper="black pepper" in (query_canon or ()),
+        include_sugar="sugar" in (query_canon or ()),
+        allergens=allergens,
+    )
+    card = build_adapted_card(
+        row,
+        query_canon,
+        lookup=lookup,
+        staples=active_staples,
+        allergens=allergens,
+        parents=getattr(assets, "parents", None),
+        strict=strict,
+    )
 
     if match_tier == "none":
         lines = [
@@ -124,18 +147,29 @@ def demo_answer(
             + ", ".join(row["canon_list"][:4])
             + "."
         )
-    elif match_tier == "partial":
-        missing_mains = [
-            item for item in facts["missing"] if ingredient_importance(item) >= 3.0
-        ]
-        lines = ["Recommended: " + facts["name"]]
-        lines.append(
-            "Heads up — this isn't an exact match. You'd still need: "
-            + (", ".join(missing_mains) or ", ".join(facts["missing"][:4]))
-            + "."
+        simple_card = build_simple_pantry_card(
+            query_canon,
+            staples=active_staples,
+            allergens=allergens,
         )
+        recognized = [item for item in query_canon if item not in active_staples]
+        if simple_card and len(recognized) <= 2 and recognized:
+            lines.append(
+                "With " + ", ".join(recognized)
+                + ", you can make a simple dish from what you already have."
+            )
+        if simple_card:
+            lines.extend(["", simple_card["adapted_name"]])
+            lines.extend(_render_card(simple_card))
+        return "\n".join(lines)
     else:
-        lines = ["Recommended: " + facts["name"]]
+        if match_tier == "partial":
+            lines = [
+                "Heads up — this isn't an exact match.",
+                card["adapted_name"],
+            ]
+        else:
+            lines = [card["adapted_name"]]
 
     if pantry_additions:
         lines.append(
@@ -153,39 +187,37 @@ def demo_answer(
         for note in notes[1:]:
             lines.append(f"- {note}")
 
-    lines += [
-        "",
-        "Matched ingredients (you have): " + (", ".join(facts["matched"]) or "none"),
-        "",
-        "You'd still need: " + (", ".join(facts["missing"]) or "nothing"),
-    ]
-
-    # Substitutions are conditional suggestions, never an assumption that the
-    # user can easily swap things. Only the ones the table actually knows.
-    known = [item for item in facts["missing"] if item in SUBSTITUTIONS]
-    if known:
+    lines += _render_card(card)
+    if card["pantry_substitutes"]:
         lines += ["", "If you can't get some of those:"]
-        for item in known:
-            lines.append(f"- {item} -> {SUBSTITUTIONS[item]}")
-    else:
-        lines += [
-            "",
-            "No reliable swaps for the rest — you'd need the real ingredients, "
-            "or ask me for another recipe.",
-        ]
-
-    lines += ["", "Simplified steps:"]
-    for number, step in enumerate(_steps(row), start=1):
-        lines.append(f"{number}. {step}")
+        for swap in card["pantry_substitutes"]:
+            lines.append(f"- {swap['missing']} -> {swap['replacement']} (you already have it)")
+    elif card["dropped_ingredients"]:
+        lines += ["", "No reliable swaps — use only what is already in your pantry."]
 
     if more_count:
         lines += ["", f"{more_count} other recipe(s) matched — say 'show me more' to see them."]
 
-    lines += [
-        "",
-        "Demo answer generated locally from the retrieved recipe. No LLM call was made.",
-    ]
     return "\n".join(lines)
+
+
+def _render_card(card: dict) -> list[str]:
+    """Render the canonical code-built card shape used by demo and LLM paths."""
+    lines = [
+        "",
+        "You'll use: " + (", ".join(card["usable_ingredients"]) or "pantry staples"),
+        "",
+        "Steps:",
+    ]
+    lines.extend(
+        f"{number}. {step}"
+        for number, step in enumerate(card.get("steps", ()), start=1)
+    )
+    lines.extend(["", "What changed: " + card["adaptation_note"]])
+    upgrades = card.get("upgrade_ingredients", ())
+    if upgrades:
+        lines.extend(["", "Next time, you could add " + ", ".join(upgrades) + "."])
+    return lines
 
 
 def _demo_summary(assets: Assets, pos: int, query_canon: Sequence[str], label: str) -> str:
@@ -256,16 +288,21 @@ def demo_followup(
     if any(word in text for word in ("substitut", "replace", "instead")):
         facts = version_facts(assets.df.iloc[positions[0]], query_canon)
         lines = [f"Substitutions for {facts['name']}:", ""]
-        known = [item for item in facts["missing"] if item in SUBSTITUTIONS]
-        if known:
-            lines.append("Only if you can't get them — these swaps work:")
-            for item in known:
-                lines.append(f"- {item} -> {SUBSTITUTIONS[item]}")
+        row = assets.df.iloc[positions[0]]
+        staples = get_staples()
+        card = build_adapted_card(
+            row,
+            query_canon,
+            lookup=getattr(assets, "lookup", None),
+            staples=staples,
+            parents=getattr(assets, "parents", None),
+        )
+        if card["pantry_substitutes"]:
+            lines.append("If you can't get some of those:")
+            for swap in card["pantry_substitutes"]:
+                lines.append(f"- {swap['missing']} -> {swap['replacement']} (you already have it)")
         else:
-            lines.append(
-                "I don't have reliable swaps from this recipe — you'd need the "
-                "real ingredients, or ask me for another recipe."
-            )
+            lines.append("No reliable swaps for the rest.")
         return "\n".join(lines)
 
     if any(word in text for word in ("step", "how", "cook", "method", "instruction")):
@@ -277,9 +314,9 @@ def demo_followup(
         return "\n".join(lines)
 
     return (
-        "Ollama isn't connected, so I'm answering with the local demo. I can cover "
-        "the fastest option, the fewest missing ingredients, substitutions, the "
-        "cooking steps, or more recipes. Start Ollama for free-form follow-ups."
+        "I can answer common follow-ups about the fastest option, the fewest "
+        "missing ingredients, substitutions, cooking steps, or more recipes. "
+        "Try asking about one of those."
     )
 
 
