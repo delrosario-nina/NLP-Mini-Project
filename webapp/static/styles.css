@@ -216,9 +216,16 @@ button, textarea, input { font-family: inherit; }
   color: var(--sidebar-muted);
 }
 
-.conv-list { display: grid; gap: 2px; }
+.conv-list {
+  display: grid;
+  gap: 2px;
+  /* minmax(0, ...) lets the column shrink below the titles' natural width,
+     so long chat names ellipsize instead of stretching the sidebar and
+     pushing the delete button out of reach. */
+  grid-template-columns: minmax(0, 1fr);
+}
 
-.conv-item { position: relative; }
+.conv-item { position: relative; min-width: 0; }
 
 .conv {
   width: 100%;
@@ -1239,7 +1246,9 @@ button, textarea, input { font-family: inherit; }
     width: 280px;
     transform: translateX(-100%);
     transition: transform 0.24s ease;
-    overflow: visible;
+    /* The drawer inherits overflow: hidden from the base rule: anything that
+       misbehaves width-wise clips at the drawer edge instead of spilling
+       over the chat. */
   }
 
   .sidebar.open { transform: translateX(0); }
