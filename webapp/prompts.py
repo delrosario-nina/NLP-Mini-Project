@@ -163,6 +163,7 @@ def _context_prompt(
     constraints: dict | None = None,
     versions_note: str = "",
     primary_note: str = "",
+    match_note: str = "",
 ) -> str:
     base = (
         f"The user has these ingredients: {pantry}\n"
@@ -174,6 +175,8 @@ def _context_prompt(
         base += f"\n\n{versions_note}"
     if primary_note:
         base += f"\n\n{primary_note}"
+    if match_note:
+        base += f"\n\n{match_note}"
     if not with_tasks:
         return base + "\n\nUse only these recipes. Answer the user's latest message."
 
@@ -184,7 +187,10 @@ def _context_prompt(
         "it fits (it matches the most pantry ingredients and misses the fewest). Do not "
         "present a [Backup recipe] unless the user asks for more options.\n"
         + TASK_MATCH
-        + "\n3. For each missing ingredient, suggest a substitute only if it is reasonable; otherwise say there is none.\n"
+        + "\n3. Say plainly which ingredients the user still needs. Do NOT assume they can "
+        "easily substitute anything. Offer a substitute only when it is a genuinely "
+        "different, commonly available ingredient that fills the same role (e.g. calamansi "
+        "for lemon) — otherwise say they would need to get it or should pick another recipe.\n"
         "4. Rewrite the cooking instructions as short numbered steps. Keep all quantities and times."
     )
 
@@ -212,6 +218,35 @@ def _versions_note(assets: Assets, top_pos: int | None, pantry: Sequence[str]) -
     )
 
 
+def _match_note(match_tier: str, unknown: str = "", primary_name: str = "") -> str:
+    """Tell the model how honest to be about the quality of the match.
+
+    A 3B model paraphrases instructions badly ("no recipe like Diniguan" for
+    "no recipe like your request"), so the note hands it the opening sentence
+    to use instead of describing one.
+    """
+    if match_tier == "none":
+        listing = f" {unknown}" if unknown else " those ingredients"
+        return (
+            "IMPORTANT: the primary recipe shares NOTHING with the user's pantry. "
+            "Open your answer with exactly this sentence and continue from it:\n"
+            f"\"I don't have a recipe that uses{listing}. The closest thing I "
+            f"can suggest is '{primary_name}'.\"\n"
+            "Present the primary recipe as the closest alternative — never as a "
+            "recommendation or as something the user asked for."
+        )
+    if match_tier == "partial":
+        return (
+            "IMPORTANT: the primary recipe matches none of the user's main "
+            "ingredients — only seasonings or aromatics. Open with a short "
+            "heads-up before anything else, for example:\n"
+            f"\"Heads up — {primary_name} isn't an exact match for what you "
+            "have. You'd still need: <list its main missing ingredients>.\"\n"
+            "Then present the recipe as a close option, not an exact match."
+        )
+    return ""
+
+
 def build_chat_messages(
     assets: Assets,
     pantry: str,
@@ -220,6 +255,8 @@ def build_chat_messages(
     turns: Sequence[dict],
     focus_row: int | None = None,
     constraints: dict | None = None,
+    match_tier: str = "match",
+    unmapped: Sequence[str] = (),
 ) -> list[dict]:
     """Multi-turn prompt: pantry context first, then the real conversation.
 
@@ -244,6 +281,11 @@ def build_chat_messages(
     )
     top_pos = hits[0][0] if hits else None
     versions_note = _versions_note(assets, top_pos, query_canon)
+    unknown = ", ".join(item for item in unmapped if len(item) > 2)[:120]
+    primary_name = (
+        version_facts(assets.df.iloc[top_pos], query_canon)["name"] if top_pos is not None else ""
+    )
+    match_note = _match_note(match_tier, unknown, primary_name)
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if not prior:
@@ -258,6 +300,7 @@ def build_chat_messages(
                     constraints=constraints,
                     versions_note=versions_note,
                     primary_note=_primary_note(assets, hits, query_canon),
+                    match_note=match_note,
                 ),
             }
         )
@@ -273,6 +316,7 @@ def build_chat_messages(
                 with_tasks=False,
                 constraints=constraints,
                 versions_note=versions_note,
+                match_note=match_note,
             ),
         }
     )

@@ -366,6 +366,11 @@ function constraintChips(constraints) {
   if (constraints.allergens && constraints.allergens.length) {
     chips.push(`<span class="chip c-warn">no ${constraints.allergens.map(esc).join(", ")}</span>`);
   }
+  if (constraints.match === "none") {
+    chips.push(`<span class="chip c-warn">no recipe like that — closest shown</span>`);
+  } else if (constraints.match === "partial") {
+    chips.push(`<span class="chip c-warn">partial match</span>`);
+  }
   if (constraints.diet_fallback) {
     chips.push(`<span class="chip c-warn">no ${esc(constraints.diet)} match — closest shown</span>`);
   }
