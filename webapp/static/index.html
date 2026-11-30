@@ -9,7 +9,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;0,9..144,700;1,9..144,600&family=Karla:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css">
+  <!-- Static assets are versioned: bump ?v= whenever styles.css or app.js
+       changes, so every browser drops its cached copy instead of mixing an
+       old script with a new page (or the reverse). The HTML itself is served
+       with Cache-Control: no-cache, so these strings are always current. -->
+  <link rel="stylesheet" href="/static/styles.css?v=2026-12-01">
 </head>
 <body>
   <div class="grain" aria-hidden="true"></div>
@@ -145,6 +149,6 @@
     <p class="noscript">This interface needs JavaScript enabled.</p>
   </noscript>
 
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v=2026-12-01" defer></script>
 </body>
 </html>

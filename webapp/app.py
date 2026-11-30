@@ -289,7 +289,10 @@ def api_chat(body: ChatIn):
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html")
+    # no-cache = always revalidate, never serve a stale page shell. The HTML
+    # itself is tiny, and freshness here guarantees the ?v= asset links are
+    # always current, so styles/app.js can never be torn from their markup.
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
