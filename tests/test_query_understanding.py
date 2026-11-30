@@ -1,4 +1,4 @@
-"""Tests for src/query_understanding.py — the constraint and pantry mechanism.
+﻿"""Tests for src/query_understanding.py â€” the constraint and pantry mechanism.
 
 HOW TO USE
     From the repository root:  python -m unittest discover -s tests -v
@@ -23,6 +23,7 @@ from query_understanding import (  # noqa: E402
     pantry_changed,
     parse_constraints,
     rank_by_pantry_fit,
+    classify_match,
 )
 
 import pandas as pd  # noqa: E402
@@ -263,12 +264,20 @@ class QueryUnderstandingTestCase(unittest.TestCase):
         # Chicken Tinola has no shrimp, so it loses on matched weight.
         self.assertEqual(ranked[1][0], 1)
 
+    def test_classify_match_honesty(self):
+        # Row 1 (Pork Adobo) uses pork_belly (a main) and seasonings.
+        self.assertEqual(classify_match(self.df.iloc[0], ["pork_belly", "garlic"]), "match")
+        # Only aromatics in common -> partial, not a confident match.
+        self.assertEqual(classify_match(self.df.iloc[0], ["garlic"]), "partial")
+        # Nothing in common -> none, and the answer must say so.
+        self.assertEqual(classify_match(self.df.iloc[0], ["tilapia"]), "none")
+
     def test_rank_demotes_novelty_recipes_on_ties(self):
         pantry = ["tomato"]
         # Both rows match tomato with the same importance weight; the tie must
         # be broken by novelty, so the real dish ranks ahead of the bento.
         # (A novelty recipe that matches strictly MORE of the pantry can still
-        # win — the demotion is a tie-breaker, not an override.)
+        # win â€” the demotion is a tie-breaker, not an override.)
         ranked = rank_by_pantry_fit(self.df, [(2, 1.0), (4, 0.9)], pantry)
         self.assertEqual(ranked[0][0], 4)
         self.assertEqual(ranked[-1][0], 2)
@@ -276,3 +285,4 @@ class QueryUnderstandingTestCase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

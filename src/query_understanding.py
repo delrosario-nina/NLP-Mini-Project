@@ -506,6 +506,30 @@ def category_positions(df, category: str) -> list[int]:
     ]
 
 
+def classify_match(row, pantry: Sequence[str]) -> str:
+    """How well one recipe actually uses the user's pantry.
+
+    Retrieval always returns SOMETHING (dense never scores zero), so a
+    near-miss can look identical to a perfect match unless the answer says
+    which of the three it is:
+
+        "match"    the user has at least one of the recipe's main ingredients
+        "partial"  the user has some seasonings/aromatics but none of the mains
+        "none"     the recipe shares nothing with the pantry
+
+    The answer must not present a "none"/"partial" as a confident
+    recommendation — it should say there is no recipe like that and offer
+    this one as the closest alternative.
+    """
+    facts = version_facts(row, pantry)
+    if not facts["matched"]:
+        return "none"
+    for item in facts["matched"]:
+        if ingredient_importance(item) >= 3.0:  # main ingredient
+            return "match"
+    return "partial"
+
+
 def rank_by_pantry_fit(df, hits, pantry: Sequence[str]):
     """Order retrieved recipes by how well they use the user's pantry.
 

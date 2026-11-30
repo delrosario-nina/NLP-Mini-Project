@@ -22,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from retrieval import Assets, _steps, _servings_text, recipe_facts as version_facts  # noqa: E402
+from dish_groups import ingredient_importance, version_facts  # noqa: E402
+from retrieval import Assets, _steps, _servings_text  # noqa: E402
 
 # Demo-only substitution ideas, copied from examples/demo_answer.py. These are
 # illustrative, not learned from the dataset.
@@ -87,13 +88,17 @@ def demo_answer(
     constraints: dict | None = None,
     more_count: int = 0,
     pantry_additions: Sequence[str] = (),
+    match_tier: str = "match",
+    unmapped: Sequence[str] = (),
 ) -> str:
     """Deterministic answer computed from the top recipe. No model call.
 
     Mirrors examples/demo_answer.py so the UI can be tested without Ollama and
     so the group can compare the LLM wording against a known-good baseline.
     Recommends ONE recipe; versions and extra matches are surfaced separately
-    in the interface.
+    in the interface. The opening is honest about match quality: a recipe that
+    shares nothing with the pantry is offered as the closest alternative, not
+    presented as a confident recommendation.
     """
     if not hits:
         return (
@@ -104,7 +109,34 @@ def demo_answer(
     constraints = constraints or {}
     row = assets.df.iloc[hits[0][0]]
     facts = version_facts(row, query_canon)
-    lines = ["Recommended: " + facts["name"]]
+    unknown = ", ".join(item for item in unmapped if len(item) > 2)[:120]
+
+    if match_tier == "none":
+        lines = [
+            "I don't have a recipe that uses "
+            + (unknown or "those ingredients")
+            + "."
+        ]
+        lines.append(
+            "The closest I can offer is "
+            + facts["name"]
+            + " — it uses "
+            + ", ".join(row["canon_list"][:4])
+            + "."
+        )
+    elif match_tier == "partial":
+        missing_mains = [
+            item for item in facts["missing"] if ingredient_importance(item) >= 3.0
+        ]
+        lines = ["Recommended: " + facts["name"]]
+        lines.append(
+            "Heads up — this isn't an exact match. You'd still need: "
+            + (", ".join(missing_mains) or ", ".join(facts["missing"][:4]))
+            + "."
+        )
+    else:
+        lines = ["Recommended: " + facts["name"]]
+
     if pantry_additions:
         lines.append(
             "- Updated pantry: now includes "
@@ -125,17 +157,22 @@ def demo_answer(
         "",
         "Matched ingredients (you have): " + (", ".join(facts["matched"]) or "none"),
         "",
-        "Missing ingredients: " + (", ".join(facts["missing"]) or "none"),
-        "",
-        "Suggested substitutions:",
+        "You'd still need: " + (", ".join(facts["missing"]) or "nothing"),
     ]
-    found = False
-    for item in facts["missing"]:
-        if item in SUBSTITUTIONS:
+
+    # Substitutions are conditional suggestions, never an assumption that the
+    # user can easily swap things. Only the ones the table actually knows.
+    known = [item for item in facts["missing"] if item in SUBSTITUTIONS]
+    if known:
+        lines += ["", "If you can't get some of those:"]
+        for item in known:
             lines.append(f"- {item} -> {SUBSTITUTIONS[item]}")
-            found = True
-    if not found:
-        lines.append("- No reliable substitution from the retrieved recipe.")
+    else:
+        lines += [
+            "",
+            "No reliable swaps for the rest — you'd need the real ingredients, "
+            "or ask me for another recipe.",
+        ]
 
     lines += ["", "Simplified steps:"]
     for number, step in enumerate(_steps(row), start=1):
@@ -219,13 +256,16 @@ def demo_followup(
     if any(word in text for word in ("substitut", "replace", "instead")):
         facts = version_facts(assets.df.iloc[positions[0]], query_canon)
         lines = [f"Substitutions for {facts['name']}:", ""]
-        found = False
-        for item in facts["missing"]:
-            if item in SUBSTITUTIONS:
+        known = [item for item in facts["missing"] if item in SUBSTITUTIONS]
+        if known:
+            lines.append("Only if you can't get them — these swaps work:")
+            for item in known:
                 lines.append(f"- {item} -> {SUBSTITUTIONS[item]}")
-                found = True
-        if not found:
-            lines.append("- No reliable substitution from the retrieved recipe.")
+        else:
+            lines.append(
+                "I don't have reliable swaps from this recipe — you'd need the "
+                "real ingredients, or ask me for another recipe."
+            )
         return "\n".join(lines)
 
     if any(word in text for word in ("step", "how", "cook", "method", "instruction")):

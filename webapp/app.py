@@ -38,6 +38,7 @@ if str(HERE) not in sys.path:
 import demo  # noqa: E402
 import prompts  # noqa: E402
 import retrieval  # noqa: E402
+from query_understanding import classify_match  # noqa: E402
 
 STATIC = HERE / "static"
 
@@ -214,6 +215,20 @@ def api_chat(body: ChatIn):
     else:
         no_match_reason = None
 
+    # How honestly the answer must speak: retrieval always returns SOMETHING,
+    # so a dish that shares nothing with the pantry must be offered as the
+    # closest alternative, not presented as a confident recommendation.
+    match_tier = (
+        classify_match(assets.df.iloc[hits[0][0]], pantry_expanded) if hits else "none"
+    )
+    constraint_report["match"] = match_tier
+
+    # When nothing canonicalized, the honest message should NAME what the
+    # system did not recognize instead of a vague "those ingredients".
+    if match_tier == "none" and not pantry_unmapped:
+        _, raw_unmapped = retrieval.parse_query(search_text, assets.lookup)
+        pantry_unmapped = [t for t in raw_unmapped if len(t) > 2]
+
     # Honest pantry description for the prompt: the first message plus the
     # ingredients the user mentioned later in the conversation.
     first_canon, _ = retrieval.parse_query(body.pantry, assets.lookup)
@@ -269,6 +284,7 @@ def api_chat(body: ChatIn):
                     assets, hits, pantry_expanded,
                     constraints=constraint_report, more_count=more_count,
                     pantry_additions=last_additions if updated else (),
+                    match_tier=match_tier, unmapped=pantry_unmapped,
                 )
             for piece in demo.chunk_text(text):
                 yield demo.sse("token", {"text": piece})
@@ -311,7 +327,8 @@ def api_chat(body: ChatIn):
                 turns,
                 focus_row=focus_row,
                 constraints=constraint_report,
-                allowed_positions=filter_positions,
+                match_tier=match_tier,
+                unmapped=pantry_unmapped,
             )
             for piece in prompts.generate(messages):
                 yield demo.sse("token", {"text": piece})
@@ -330,7 +347,10 @@ def api_chat(body: ChatIn):
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html")
+    # no-cache = always revalidate, never serve a stale page shell. The HTML
+    # itself is tiny, and freshness here guarantees the ?v= asset links are
+    # always current, so styles/app.js can never be torn from their markup.
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")

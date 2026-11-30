@@ -254,14 +254,66 @@ function selectConversation(id) {
 }
 
 function deleteConversation(id) {
+  const wasActive = state.activeId === id;
   state.conversations = state.conversations.filter((conversation) => conversation.id !== id);
-  if (state.activeId === id) {
+  if (wasActive) {
     state.activeId = state.conversations.length ? state.conversations[0].id : null;
+    // The open recipe (if any) belongs to the deleted chat; close it so no
+    // stale card or panel outlives its conversation.
+    state.openRecipe = null;
+    setView("closed");
   }
   saveStore();
   renderConversations();
   renderChat();
   scrollToBottom(true);
+  updateHeader();
+}
+
+/* ---------- confirmation dialog (destructive actions) ---------------------- */
+
+function confirmAction({ title, body, okLabel }) {
+  return new Promise((resolve) => {
+    if (!$("#confirm").hidden) {
+      resolve(false);
+      return;
+    }
+    const previousFocus = document.activeElement;
+    const dialog = $("#confirm");
+    const finish = (accepted) => {
+      dialog.hidden = true;
+      state.pendingConfirm = null;
+      if (previousFocus && document.body.contains(previousFocus)) previousFocus.focus();
+      resolve(accepted);
+    };
+
+    $("#confirm-title").textContent = title || "Are you sure?";
+    $("#confirm-body").textContent = body || "";
+    $("#confirm-ok").textContent = okLabel || "Confirm";
+    dialog.hidden = false;
+    state.pendingConfirm = finish;
+
+    $("#confirm-ok").onclick = () => finish(true);
+    $("#confirm-cancel").onclick = () => finish(false);
+    $("#confirm-backdrop").onclick = () => finish(false);
+    $("#confirm-cancel").focus();
+  });
+}
+
+function confirmOpen() {
+  return !$("#confirm").hidden;
+}
+
+async function requestDelete(id) {
+  const conversation = state.conversations.find((item) => item.id === id);
+  if (!conversation) return;
+  const name = conversation.title === "New chat" ? "this empty chat" : `"${conversation.title}"`;
+  const ok = await confirmAction({
+    title: "Delete chat?",
+    body: `${name} and its messages will be removed from this browser. This can't be undone.`,
+    okLabel: "Delete",
+  });
+  if (ok) deleteConversation(id);
 }
 
 function renderConversations() {
@@ -313,6 +365,11 @@ function constraintChips(constraints) {
   }
   if (constraints.allergens && constraints.allergens.length) {
     chips.push(`<span class="chip c-warn">no ${constraints.allergens.map(esc).join(", ")}</span>`);
+  }
+  if (constraints.match === "none") {
+    chips.push(`<span class="chip c-warn">no recipe like that — closest shown</span>`);
+  } else if (constraints.match === "partial") {
+    chips.push(`<span class="chip c-warn">partial match</span>`);
   }
   if (constraints.diet_fallback) {
     chips.push(`<span class="chip c-warn">no ${esc(constraints.diet)} match — closest shown</span>`);
@@ -431,6 +488,11 @@ function updateHeader() {
   $("#chat-sub").textContent = conversation && conversation.pantry
     ? `Pantry · ${conversation.pantry}`
     : "Filipino recipe assistant";
+  const deleteButton = $("#delete-chat");
+  deleteButton.disabled = !conversation;
+  deleteButton.title = conversation
+    ? `Delete "${conversation.title}"`
+    : "Nothing to delete";
 }
 
 function renderStarters() {
@@ -901,11 +963,16 @@ function init() {
     const remove = event.target.closest("[data-del]");
     if (remove) {
       event.stopPropagation();
-      deleteConversation(remove.dataset.del);
+      requestDelete(remove.dataset.del);
       return;
     }
     const item = event.target.closest("[data-conv]");
     if (item) selectConversation(item.dataset.conv);
+  });
+
+  $("#delete-chat").addEventListener("click", () => {
+    const conversation = activeConversation();
+    if (conversation) requestDelete(conversation.id);
   });
 
   $("#messages").addEventListener("click", (event) => {
@@ -945,6 +1012,10 @@ function init() {
 
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
+    if (confirmOpen()) {
+      if (state.pendingConfirm) state.pendingConfirm(false);
+      return;
+    }
     if (state.view !== "closed") setView("closed");
     else if ($("#sidebar").classList.contains("open")) closeSidebar();
   });

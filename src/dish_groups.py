@@ -211,8 +211,11 @@ def ingredient_importance(name: str) -> float:
 
     Main ingredients matter most; pantry staples barely matter; unknown items
     are treated conservatively so the system does not silently understate cost.
+
+    Canonicals such as ``pork_belly`` use underscores while the MAIN_INGREDIENTS
+    set spells them with spaces; normalising the key makes both forms hit.
     """
-    key = str(name).strip().lower()
+    key = str(name).strip().lower().replace("_", " ")
     if key in STAPLES:
         return 0.25
     if key in SEASONINGS:
