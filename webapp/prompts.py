@@ -37,6 +37,7 @@ class LLMUnavailable(RuntimeError):
 SYSTEM_PROMPT = (
     "You are a Filipino recipe assistant. "
     "Use ONLY the recipes provided in the context. "
+    "Assume the user ONLY has the ingredients they explicitly listed—never assume they have other ingredients on hand. "
     "Do not invent ingredients, quantities, cooking times, or steps that are not in the context. "
     "A substitute must be a DIFFERENT ingredient the user could reasonably have; "
     "never name the missing ingredient as its own substitute. "
@@ -54,6 +55,7 @@ def _context_block(assets: Assets, pos: int, query_canon: Sequence[str], label: 
     """One recipe as prompt context, with deterministic match hints."""
     row = assets.df.iloc[pos]
     hint = ""
+    time_txt = str(row.get("total_time", "")).strip() or "not stated"
     if GIVE_MATCH_HINTS:
         facts = version_facts(row, query_canon)
         matched = facts["matched"]
@@ -64,6 +66,7 @@ def _context_block(assets: Assets, pos: int, query_canon: Sequence[str], label: 
         )
     return (
         f"{label} {row['recipe_name']}\n"
+        f"Total time: {time_txt}\n"
         f"Ingredients: {row['ingredients']}{hint}\n"
         f"Instructions: {str(row['instructions'])[:max_chars]}"
     )
@@ -179,8 +182,9 @@ def _context_prompt(
         "it fits (it matches the most pantry ingredients and misses the fewest). Do not "
         "present a [Backup recipe] unless the user asks for more options.\n"
         + TASK_MATCH
-        + "\n3. For each missing ingredient, suggest a substitute only if it is reasonable; otherwise say there is none.\n"
-        "4. Rewrite the cooking instructions as short numbered steps. Keep all quantities and times."
+        + "\n3. For each missing ingredient, suggest a substitute only if it is reasonable; otherwise say there is none,"
+        "or state clearly that they would need to buy it. Do not assume they have any other ingredients.\n"
+        "4. Rewrite the cooking instructions as at most 6 short numbered steps. Keep all quantities and times."
     )
 
 
@@ -294,7 +298,7 @@ def generate(messages: list[dict]) -> Iterator[str]:
             model=LLM_MODEL,
             messages=messages,
             stream=True,
-            options={"temperature": 0, "seed": SEED, "num_predict": 500},
+            options={"temperature": 0, "seed": SEED, "num_predict": 750},
         ):
             piece = (chunk.get("message") or {}).get("content") or ""
             if piece:
