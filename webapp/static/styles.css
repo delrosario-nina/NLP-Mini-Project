@@ -1096,6 +1096,84 @@ button, textarea, input { font-family: inherit; }
 
 .noscript { position: relative; z-index: 2; padding: 16px 24px; color: var(--annatto); }
 
+/* ---------- Confirmation dialog ---------- */
+
+.confirm {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.confirm-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(38, 48, 27, 0.45);
+  backdrop-filter: blur(4px);
+}
+
+.confirm-card {
+  position: relative;
+  width: min(420px, 100%);
+  padding: 22px 24px 18px;
+  border: 1px solid var(--ink);
+  border-radius: 20px;
+  background: var(--paper-3);
+  box-shadow: 0 30px 70px -25px rgba(38, 48, 27, 0.7);
+  animation: pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.confirm-card h3 {
+  margin: 0 0 8px;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 1.15rem;
+  letter-spacing: -0.01em;
+}
+
+.confirm-card p {
+  margin: 0 0 18px;
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.confirm-actions button {
+  padding: 8px 16px;
+  border-radius: 10px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: var(--cursor), pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+
+.confirm-cancel {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink-soft);
+}
+
+.confirm-cancel:hover {
+  background: var(--paper-2);
+  border-color: var(--ink);
+}
+
+.confirm-ok {
+  border: 1px solid #8c2e00;
+  background: var(--annatto);
+  color: #fffdf7;
+}
+
+.confirm-ok:hover { background: #c74800; transform: translateY(-1px); }
+
 /* ---------- Scrollbars ---------- */
 
 .chat-scroll::-webkit-scrollbar,
