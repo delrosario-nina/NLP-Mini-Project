@@ -530,6 +530,23 @@ def classify_match(row, pantry: Sequence[str]) -> str:
     return "partial"
 
 
+def detect_strict_pantry(texts: Sequence[str] | str) -> bool:
+    """Detect an exhaustive-pantry request without changing match-quality logic."""
+    if isinstance(texts, str):
+        texts = [texts]
+    lowered = " ".join(str(text).lower() for text in texts)
+    patterns = (
+        r"\bonly have\b",
+        r"\byun lang\b",
+        r"\bito lang\b",
+        r"\bwala nang iba\b",
+        r"\bwalang iba\b",
+        r"\bjust have\b",
+        r"\bthat's all\b",
+    )
+    return any(__import__("re").search(pattern, lowered) for pattern in patterns)
+
+
 def rank_by_pantry_fit(df, hits, pantry: Sequence[str]):
     """Order retrieved recipes by how well they use the user's pantry.
 

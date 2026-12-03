@@ -3,7 +3,6 @@
 Split from the original rag.py so each file has one job:
     retrieval.py   parquet -> assets -> hybrid hits -> JSON cards
     prompts.py     hits -> LLM prompt -> streamed answer               (this file)
-    demo.py        hits -> deterministic answer + SSE helpers
 
 The prompt makes the LLM a presenter, not a decider: retrieval + pantry fit
 already chose the [Primary recipe] the interface displays, and the model is
@@ -13,19 +12,26 @@ told to present exactly that. Backups are only mentioned on request.
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Iterator, Sequence
-from urllib.request import urlopen
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from retrieval import Assets, recipe_facts as version_facts, version_cards  # noqa: E402
+from dotenv import load_dotenv  # noqa: E402
 
-LLM_MODEL = "llama3.2:3b"
+load_dotenv(ROOT / ".env")
+
+DEFAULT_LOCAL_MODEL = "llama3.2:3b"
+LLM_TIMEOUT = float(os.environ.get("LUTONG_LLM_TIMEOUT", "120"))
 SEED = 42
 GIVE_MATCH_HINTS = True
 
@@ -35,14 +41,13 @@ class LLMUnavailable(RuntimeError):
 
 
 SYSTEM_PROMPT = (
-    "You are a Filipino recipe assistant. "
-    "Use ONLY the recipes provided in the context. "
-    "Assume the user ONLY has the ingredients they explicitly listed—never assume they have other ingredients on hand. "
-    "Do not invent ingredients, quantities, cooking times, or steps that are not in the context. "
-    "A substitute must be a DIFFERENT ingredient the user could reasonably have; "
-    "never name the missing ingredient as its own substitute. "
-    "If the recipe is not the dish type the user asked for, say so instead of pretending. "
-    "Reply in the same language as the user's message (English, Tagalog, or Taglish)."
+    "You are Lutong Pantry, a Filipino recipe assistant. "
+    "Use only USER_INGREDIENTS plus STAPLES. For an adapted card, reword each "
+    "fixed, source-backed step for clarity and in the user's language; do not "
+    "add, remove, combine, split, or reorder steps, ingredients, or cooking "
+    "techniques. Never add quantities or times. A swap must be genuinely "
+    "different, commonly available, and already owned. Never say buy or get. "
+    "Never refuse a tiny pantry. Reply in the user's language."
 )
 TASK_MATCH = (
     "2. Report the matched and missing ingredients exactly as listed in the context for the recommended recipe."
@@ -162,9 +167,12 @@ def _context_prompt(
     versions_note: str = "",
     primary_note: str = "",
     match_note: str = "",
+    adapted_card: dict | None = None,
+    staples: Sequence[str] = (),
 ) -> str:
     base = (
-        f"The user has these ingredients: {pantry}\n"
+        f"USER_INGREDIENTS: {pantry}\n"
+        f"STAPLES: {', '.join(staples) or 'salt, water, cooking oil'}\n"
         f"(Normalized ingredient names: {', '.join(query_canon) or 'none recognized'})\n"
         + _constraint_prompt(constraints)
         + f"\nContext recipes:\n{context}"
@@ -175,21 +183,60 @@ def _context_prompt(
         base += f"\n\n{primary_note}"
     if match_note:
         base += f"\n\n{match_note}"
+    if adapted_card:
+        owned_swaps = ", ".join(
+            f"{swap['missing']} -> {swap['replacement']} (owned)"
+            for swap in adapted_card.get("pantry_substitutes", ())
+        ) or "none"
+        fixed_steps = "\n".join(
+            f"{number}. [source_recipe_id={step['source_recipe_id']}; "
+            f"source_sentence_index={step['source_sentence_index']}] {step['text']}"
+            for number, step in enumerate(adapted_card.get("steps", ()), start=1)
+        )
+        upgrades = adapted_card.get("upgrade_ingredients", ())
+        not_used = adapted_card.get("not_used_ingredients", ())
+        base += (
+            "\n\nCODE-BUILT ADAPTED CARD:\n"
+            f"[NAME] {adapted_card['adapted_name']}\n"
+            f"[USE] {', '.join(adapted_card['usable_ingredients']) or 'pantry staples'}\n"
+            f"[NOT_USED] {', '.join(not_used) or 'none'}\n"
+            f"[STEPS]\n{fixed_steps}\n"
+            f"[CHANGED] {adapted_card['adaptation_note']}\n"
+            f"Owned pantry substitutes: {owned_swaps}\n"
+            f"Cookability tier: {adapted_card['cookability_tier']}\n"
+            "Rewrite only the fixed steps below for clarity and in the user's language. "
+            "Keep exactly the same number and order of steps, ingredients, and cooking "
+            "techniques. Do not invent, combine, split, remove, or rearrange steps, "
+            "and do not add a cooking action, ingredient, quantity, or time. The code "
+            "controls the name, use list, not-used list, what-changed text, and optional "
+            "upgrade.\n"
+            + (
+                "[UPGRADE] Next time, you could add "
+                + ", ".join(upgrades)
+                + ".\n"
+                if upgrades else "There is no [UPGRADE] block.\n"
+            )
+        )
+    base += (
+        "\n\nFORMAT (for an adapted card):\n"
+        "[NAME] one short dish name\n[USE] repeat the exact use list\n"
+        "[NOT_USED] repeat the exact not-used list\n[STEPS]\n"
+        "1. Reword fixed step one\n[CHANGED] repeat the provided explanation\n"
+        "[UPGRADE] only if the card provides one. Do not emit any other labels."
+    )
     if not with_tasks:
         return base + "\n\nUse only these recipes. Answer the user's latest message."
 
-    return (
-        base
-        + "\n\nTasks:\n"
-        "1. Present the [Primary recipe] as your recommendation and briefly explain why "
-        "it fits (it matches the most pantry ingredients and misses the fewest). Do not "
-        "present a [Backup recipe] unless the user asks for more options.\n"
-        + TASK_MATCH
-        + "\n3. Say plainly which ingredients the user still needs. Do NOT assume they can "
-        "easily substitute anything. Offer a substitute only when it is a genuinely "
-        "different, commonly available ingredient that fills the same role (e.g. calamansi "
-        "for lemon) — otherwise say they would need to get it or should pick another recipe.\n"
-        "4. Rewrite the cooking instructions as short numbered steps. Keep all quantities and times."
+    return base + (
+        "\n\nTasks:\n"
+        "1. Present the code-built adapted dish honestly. The retrieved recipe is only "
+        "a technique reference. Up to 3 references may be used; do not recommend one "
+        "as an exact match unless the card says it fits.\n"
+        "2. Use only USER_INGREDIENTS plus STAPLES. Never say buy or get.\n"
+        "3. For an adapted card, use exactly its fixed steps and same ingredients; "
+        "reword only. Do not invent quantities or times, and preserve diet, allergy, "
+        "and time constraints.\n"
+        "4. Swaps are allowed only when the card names an owned pantry substitute."
     )
 
 
@@ -236,12 +283,10 @@ def _match_note(match_tier: str, unknown: str = "", primary_name: str = "") -> s
         )
     if match_tier == "partial":
         return (
-            "IMPORTANT: the primary recipe matches none of the user's main "
-            "ingredients — only seasonings or aromatics. Open with a short "
-            "heads-up before anything else, for example:\n"
-            f"\"Heads up — {primary_name} isn't an exact match for what you "
-            "have. You'd still need: <list its main missing ingredients>.\"\n"
-            "Then present the recipe as a close option, not an exact match."
+            "IMPORTANT: this is a partial match. Open with the exact line:\n"
+            "\"Heads up, this isn't an exact match.\"\n"
+            "Then present the code-built adapted dish. Missing items may appear "
+            "only in the optional upgrade line, never as required shopping."
         )
     return ""
 
@@ -256,6 +301,8 @@ def build_chat_messages(
     constraints: dict | None = None,
     match_tier: str = "match",
     unmapped: Sequence[str] = (),
+    adapted_card: dict | None = None,
+    staples: Sequence[str] = (),
 ) -> list[dict]:
     """Multi-turn prompt: pantry context first, then the real conversation.
 
@@ -284,7 +331,15 @@ def build_chat_messages(
     primary_name = (
         version_facts(assets.df.iloc[top_pos], query_canon)["name"] if top_pos is not None else ""
     )
-    match_note = _match_note(match_tier, unknown, primary_name)
+    match_note = (
+        _match_note(match_tier, unknown, primary_name)
+        if hits
+        else (
+            "No recipe matched the user's pantry and selected filters. Do not invent "
+            "a retrieved recipe or imply that one matched. Explain that no match was "
+            "found and respond helpfully to the user's latest question."
+        )
+    )
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if not prior:
@@ -300,6 +355,8 @@ def build_chat_messages(
                     versions_note=versions_note,
                     primary_note=_primary_note(assets, hits, query_canon),
                     match_note=match_note,
+                    adapted_card=adapted_card,
+                    staples=staples,
                 ),
             }
         )
@@ -316,6 +373,8 @@ def build_chat_messages(
                 constraints=constraints,
                 versions_note=versions_note,
                 match_note=match_note,
+                adapted_card=adapted_card,
+                staples=staples,
             ),
         }
     )
@@ -326,8 +385,97 @@ def build_chat_messages(
     return messages
 
 
-def generate(messages: list[dict]) -> Iterator[str]:
-    """Stream answer tokens from Ollama. Raises LLMUnavailable with a usable message."""
+def render_adapted_answer(generated: str, card: dict) -> tuple[str, bool]:
+    """Render a model's step rewording with code-owned headings and facts."""
+    expected_steps = [step["text"] for step in card.get("steps", ())]
+    marker = re.search(
+        r"(?is)\[STEPS\](.*?)(?=\[(?:CHANGED|UPGRADE|NAME|USE)\]|$)",
+        generated,
+    )
+    section = marker.group(1) if marker else generated
+    step_lines = []
+    for line in section.splitlines():
+        if re.match(
+            r"(?i)^\s*(?:\[?(?:NAME|USE|STEPS|CHANGED|UPGRADE)\]?|"
+            r"(?:dish name|you'll use|numbered steps|optional one-line|what changed))\s*:?\s*$",
+            line.strip(),
+        ):
+            continue
+        match = re.match(r"^\s*\d+[.)]\s*(.+?)\s*$", line)
+        if match and match.group(1).strip():
+            step = match.group(1).strip()
+            if re.search(
+                r"(?i)\[(?:NAME|USE|STEPS|CHANGED|UPGRADE)\]|"
+                r"(?:dish name|you'll use|numbered steps|optional one-line|what changed)\s*:",
+                step,
+            ):
+                continue
+            step_lines.append(step)
+
+    shape_valid = len(step_lines) == len(expected_steps) and bool(expected_steps)
+    if not shape_valid:
+        step_lines = expected_steps
+
+    lines = [
+        str(card.get("adapted_name", "Adapted dish")),
+        "",
+        "You'll use: " + (", ".join(card.get("usable_ingredients", ())) or "pantry staples"),
+    ]
+    not_used = card.get("not_used_ingredients", ())
+    if not_used:
+        lines.extend(["", "Not used in this version: " + ", ".join(not_used)])
+    lines.extend(["", "Steps:"])
+    lines.extend(f"{number}. {step}" for number, step in enumerate(step_lines, start=1))
+    lines.extend(["", "What changed: " + str(card.get("adaptation_note", ""))])
+    upgrades = card.get("upgrade_ingredients", ())
+    if upgrades:
+        lines.extend(["", "Next time, you could add " + ", ".join(upgrades) + "."])
+    return "\n".join(lines), shape_valid
+
+
+def llm_config(*, local_fallback: bool = False) -> dict:
+    """Resolve server-side provider configuration without exposing credentials."""
+    api_key = os.environ.get("OLLAMA_API_KEY", "").strip()
+    if api_key and not local_fallback:
+        return {
+            "host": "https://ollama.com",
+            "model": os.environ.get("LUTONG_LLM_MODEL", "").strip(),
+            "api_key": api_key,
+            "provider": "ollama_cloud",
+        }
+    if local_fallback:
+        return {
+            "host": os.environ.get("OLLAMA_LOCAL_HOST", "http://localhost:11434").strip(),
+            "model": os.environ.get("OLLAMA_LOCAL_MODEL", "").strip(),
+            "api_key": "",
+            "provider": "local",
+        }
+    return {
+        "host": os.environ.get("LUTONG_LLM_HOST", "http://localhost:11434").strip(),
+        "model": os.environ.get("LUTONG_LLM_MODEL", "").strip() or DEFAULT_LOCAL_MODEL,
+        "api_key": "",
+        "provider": "local",
+    }
+
+
+def cloud_configured() -> bool:
+    return bool(os.environ.get("OLLAMA_API_KEY", "").strip())
+
+
+def local_fallback_configured() -> bool:
+    return bool(os.environ.get("OLLAMA_LOCAL_MODEL", "").strip())
+
+
+def llm_model(*, local_fallback: bool = False) -> str:
+    return str(llm_config(local_fallback=local_fallback)["model"])
+
+
+def generate(
+    messages: list[dict],
+    *,
+    local_fallback: bool = False,
+) -> Iterator[str]:
+    """Stream Ollama tokens using a bounded timeout and server-only credentials."""
     try:
         import ollama
     except ImportError as exc:
@@ -335,9 +483,25 @@ def generate(messages: list[dict]) -> Iterator[str]:
             "The 'ollama' Python package is not installed. Run: pip install ollama"
         ) from exc
 
+    config = llm_config(local_fallback=local_fallback)
+    if not config["model"]:
+        raise LLMUnavailable("No model is configured for this provider.")
+
+    host = str(config["host"]).strip()
+    if not host.startswith(("http://", "https://")):
+        host = "http://" + host
+    headers = {}
+    if config["api_key"]:
+        headers["Authorization"] = f"Bearer {config['api_key']}"
+
     try:
-        for chunk in ollama.chat(
-            model=LLM_MODEL,
+        client = ollama.Client(
+            host=host.rstrip("/"),
+            headers=headers,
+            timeout=LLM_TIMEOUT,
+        )
+        for chunk in client.chat(
+            model=str(config["model"]),
             messages=messages,
             stream=True,
             options={"temperature": 0, "seed": SEED, "num_predict": 750},
@@ -346,14 +510,14 @@ def generate(messages: list[dict]) -> Iterator[str]:
             if piece:
                 yield piece
     except Exception as exc:  # ollama raises its own connection/response errors
-        raise LLMUnavailable(friendly_llm_error(exc)) from exc
+        if isinstance(exc, LLMUnavailable):
+            raise
+        raise LLMUnavailable(friendly_llm_error(exc)) from None
 
 
 def ollama_host() -> str:
-    """Resolve OLLAMA_HOST the same way the Python client does."""
-    import os
-
-    host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").strip()
+    """Return the active server URL (never an API key)."""
+    host = str(llm_config()["host"]).strip()
     if not host.startswith(("http://", "https://")):
         host = "http://" + host
     return host.rstrip("/")
@@ -369,48 +533,86 @@ def ollama_info(timeout: float = 1.5, force: bool = False) -> dict:
     Results are cached for a few seconds: every chat turn asks whether Ollama is
     up, and probing a closed port would otherwise add a timeout to each request.
     """
+    config = llm_config()
     host = ollama_host()
     now = time.monotonic()
     cached = _OLLAMA_CACHE["info"]
+    cache_key = f"{host}|{config['model']}|{config['provider']}"
     if (
         not force
         and cached is not None
-        and _OLLAMA_CACHE["host"] == host
+        and _OLLAMA_CACHE["host"] == cache_key
         and now - float(_OLLAMA_CACHE["at"]) < _OLLAMA_TTL
     ):
         return dict(cached)  # type: ignore[arg-type]
 
+    if not config["model"]:
+        info = {
+            "available": True,
+            "host": host,
+            "models": [],
+            "has_model": False,
+            "model": "",
+            "provider": config["provider"],
+        }
+        _OLLAMA_CACHE.update({"at": now, "host": cache_key, "info": info})
+        return dict(info)
+
+    headers = {}
+    if config["api_key"]:
+        headers["Authorization"] = f"Bearer {config['api_key']}"
+    request = Request(f"{host}/api/tags", headers=headers)
     try:
-        with urlopen(f"{host}/api/tags", timeout=timeout) as response:
+        with urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except Exception:
-        info = {"available": False, "host": host, "models": [], "has_model": False}
+        info = {
+            "available": False,
+            "host": host,
+            "models": [],
+            "has_model": False,
+            "model": str(config["model"]),
+            "provider": config["provider"],
+        }
     else:
         models = [str(model.get("name", "")) for model in payload.get("models", [])]
         has_model = any(
-            name == LLM_MODEL or name == LLM_MODEL + ":latest" for name in models
+            name == config["model"]
+            or (
+                config["provider"] == "local"
+                and name == str(config["model"]) + ":latest"
+            )
+            for name in models
         )
         info = {
             "available": True,
             "host": host,
             "models": models,
             "has_model": has_model,
+            "model": str(config["model"]),
+            "provider": config["provider"],
         }
 
-    _OLLAMA_CACHE.update({"at": now, "host": host, "info": info})
+    _OLLAMA_CACHE.update({"at": now, "host": cache_key, "info": info})
     return dict(info)
 
 
 def friendly_llm_error(exc: Exception) -> str:
-    """Turn an Ollama exception into something a student can act on."""
-    text = str(exc)
-    lowered = text.lower()
-    host = ollama_host()
-    if any(word in lowered for word in ("connect", "connection", "refused", "timed out")):
-        return (
-            f"Could not reach Ollama at {host}. Start it with 'ollama serve' "
-            "and try again."
-        )
-    if "not found" in lowered or "pull" in lowered:
-        return f"Ollama is running, but {LLM_MODEL} is not available. Run: ollama pull {LLM_MODEL}"
-    return f"Ollama call failed: {text}"
+    """Map provider failures to safe text that can never contain credentials."""
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    status = status or getattr(response, "status_code", None)
+    if status == 401:
+        return "Ollama Cloud authentication failed."
+    if status == 429:
+        return "Ollama Cloud usage limit reached."
+    if status is not None and 500 <= int(status) < 600:
+        return "The Ollama service is temporarily unavailable."
+    lowered = f"{type(exc).__name__} {exc}".lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        return "The Ollama request timed out. Please prompt again."
+    if isinstance(exc, (URLError, ConnectionError)) or any(
+        word in lowered for word in ("connect", "connection", "refused", "network")
+    ):
+        return "The Ollama service could not be reached."
+    return "The Ollama request failed."

@@ -26,6 +26,9 @@ from dish_groups import (  # noqa: E402
     version_facts,
     version_positions,
 )
+from alias_map import alias_map, parents_map  # noqa: E402
+from ingredient_utils import build_lookup  # noqa: E402
+from pantry_adapt import build_adapted_card, get_staples  # noqa: E402
 
 PANTRY = ["chicken", "vinegar", "garlic", "onion"]
 DISH = "chicken inasal"
@@ -70,28 +73,38 @@ def simplify_steps(row: pd.Series, limit: int = 6) -> list[str]:
 
 def render_answer(row: pd.Series, pantry: list[str]) -> str:
     facts = version_facts(row, pantry)
+    lookup, _ = build_lookup(alias_map())
+    card = build_adapted_card(
+        row,
+        pantry,
+        lookup=lookup,
+        staples=get_staples(include_pepper=True, include_sugar=True),
+        parents=parents_map(),
+    )
     lines = [
-        f"Recommended: {facts['name']} (dataset row {int(row.name)})",
+        f"{card['adapted_name']} (dataset row {int(row.name)})",
         f"- Total time: ~{facts['display_time']}; active cook time: ~{int(facts['active_minutes'])} min",
     ]
     if facts["servings"]:
         lines.append(f"- Servings: {facts['servings']}")
 
-    lines.append("Matched ingredients (you have): " + (", ".join(facts["matched"]) or "none"))
-    lines.append("Missing ingredients: " + (", ".join(facts["missing"]) or "none"))
+    lines.append("You'll use: " + (", ".join(card["usable_ingredients"]) or "pantry staples"))
 
-    lines.append("Suggested substitutions:")
-    found = False
-    for item in facts["missing"]:
-        if item in SUBSTITUTIONS:
-            lines.append(f"- {item} -> {SUBSTITUTIONS[item]}")
-            found = True
-    if not found:
-        lines.append("- No reliable substitution from the retrieved recipe.")
+    if card["pantry_substitutes"]:
+        lines.append("If you can't get some of those:")
+        for swap in card["pantry_substitutes"]:
+            lines.append(f"- {swap['missing']} -> {swap['replacement']} (you already have it)")
+    elif card["dropped_ingredients"]:
+        lines.append("No reliable swaps — use only what is already in your pantry.")
 
-    lines.append("Simplified steps:")
-    for i, step in enumerate(simplify_steps(row), start=1):
+    lines.append("Steps:")
+    for i, step in enumerate(card["steps"], start=1):
         lines.append(f"{i}. {step}")
+    lines.append("What changed: " + card["adaptation_note"])
+    if card["upgrade_ingredients"]:
+        lines.append(
+            "Next time, you could add " + ", ".join(card["upgrade_ingredients"]) + "."
+        )
     return "\n".join(lines)
 
 

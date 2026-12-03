@@ -27,11 +27,11 @@ class TestDemoAnswer(unittest.TestCase):
             "SIMULATED CONVERSATION",
             "We found 3 versions of Chicken Inasal",
             "USER: pick the fastest",
-            "Recommended: Chicken Inasal",
-            "Matched ingredients (you have):",
-            "Missing ingredients:",
-            "Suggested substitutions:",
-            "Simplified steps:",
+            "Chicken Inasal",
+            "You'll use:",
+            "What changed:",
+            "No reliable swaps",
+            "Steps:",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)

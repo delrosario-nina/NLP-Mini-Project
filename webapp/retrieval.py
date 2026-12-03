@@ -3,7 +3,6 @@
 Split from the original rag.py so each file has one job:
     retrieval.py   parquet -> assets -> hybrid hits -> JSON cards   (this file)
     prompts.py     hits -> LLM prompt -> streamed answer
-    demo.py        hits -> deterministic answer + SSE helpers
 
 The shared alias map and constraint definitions live in ``src/``. This module
 adapts them to the webapp and owns webapp retrieval, including fuzzy typo
@@ -49,6 +48,7 @@ from ingredient_utils import (  # noqa: E402
     load_alias_map,
     parse_query as _parse_ingredient_query,
 )
+from pantry_adapt import split_reference_sentences  # noqa: E402
 
 # Same constants as notebook 04.
 EMBED_MODEL = "intfloat/multilingual-e5-small"
@@ -63,6 +63,7 @@ STOPWORDS = set("""
 i me my we our us you your he she they it have has had am is are was were be been being
 only just really please suggest recommend recipe recipes cook make cooking meal dish what
 can could would should tell show give need want find looking there here some any all with
+recip resipe luto
 or to of the a an in on by from about as into for today tonight may meron mayroon
 akong ako ko mo niya nila tayo ba na ang ng mga ay para lang po sana pa vegetarian vegan
 pescatarian veggies meat meatless no without walang karne plant based diet minute minutes
@@ -512,9 +513,21 @@ def _number(value) -> float | None:
     return None if math.isnan(number) else round(number, 1)
 
 
-def _steps(row: pd.Series, limit: int = MAX_STEPS) -> list[str]:
-    parts = [part.strip() for part in str(row.get("instructions", "")).split("|")]
-    return [part for part in parts if part][:limit]
+def _steps(row: pd.Series, limit: int = MAX_STEPS) -> list[dict]:
+    recipe_id = row.get("recipe_id")
+    if recipe_id is None or pd.isna(recipe_id):
+        return []
+    if hasattr(recipe_id, "item"):
+        recipe_id = recipe_id.item()
+    sentences = split_reference_sentences(str(row.get("instructions", "")))
+    return [
+        {
+            "text": sentence,
+            "source_recipe_id": recipe_id,
+            "source_sentence_index": index,
+        }
+        for index, sentence in enumerate(sentences[:limit])
+    ]
 
 
 def _ingredient_lines(row: pd.Series) -> list[str]:
@@ -560,11 +573,19 @@ def summarize_hits(assets: Assets, hits, query_canon: Sequence[str]) -> list[dic
     cards = []
     for rank, (pos, score) in enumerate(hits, start=1):
         row = assets.df.iloc[pos]
+        source_recipe_id = row.get("recipe_id")
+        if (
+            source_recipe_id is not None
+            and not pd.isna(source_recipe_id)
+            and hasattr(source_recipe_id, "item")
+        ):
+            source_recipe_id = source_recipe_id.item()
         facts = recipe_facts(row, query_canon)
         cards.append(
             {
                 "rank": rank,
                 "row": pos,
+                "source_recipe_id": source_recipe_id,
                 "score": round(float(score), 6),
                 "name": facts["name"],
                 "time": facts["display_time"],

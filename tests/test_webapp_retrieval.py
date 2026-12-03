@@ -30,6 +30,23 @@ class WebappRetrievalTests(unittest.TestCase):
         self.assertEqual(corrections, {})
         self.assertEqual(unmapped, [])
 
+    def test_query_stopwords_cover_typos_and_tagalog_cooking_terms(self):
+        canonicals, corrections, unmapped = retrieval.resolve_query(
+            "bigyan mo ko ng bangus and toyo and sugar kamatis na recip",
+            {
+                "bangus": "milkfish",
+                "toyo": "soy sauce",
+                "sugar": "sugar",
+                "kamatis": "tomato",
+            },
+        )
+        self.assertEqual(
+            canonicals,
+            ["milkfish", "soy sauce", "sugar", "tomato"],
+        )
+        self.assertEqual(corrections, {})
+        self.assertEqual(unmapped, [])
+
     def test_fuzzy_query_resolution_corrects_typo_and_rejects_tied_candidates(self):
         canonicals, corrections, unmapped = retrieval.resolve_query(
             "I only have tofo and am vegetarian", {"tofu": "tofu"}
@@ -94,6 +111,32 @@ class WebappRetrievalTests(unittest.TestCase):
         )
         facts = retrieval.recipe_facts(row, ["tofu"])
         self.assertEqual(facts["missing"], ["garlic"])
+
+    def test_displayed_recipe_steps_keep_source_recipe_and_sentence_ids(self):
+        row = pd.Series({
+            "recipe_id": 88,
+            "instructions": "Add tofu. Cook tofu. Serve.",
+        })
+        self.assertEqual(
+            retrieval._steps(row),
+            [
+                {
+                    "text": "Add tofu.",
+                    "source_recipe_id": 88,
+                    "source_sentence_index": 0,
+                },
+                {
+                    "text": "Cook tofu.",
+                    "source_recipe_id": 88,
+                    "source_sentence_index": 1,
+                },
+                {
+                    "text": "Serve.",
+                    "source_recipe_id": 88,
+                    "source_sentence_index": 2,
+                },
+            ],
+        )
 
     def test_pantry_ranking_prioritizes_non_staple_matches_before_missing_count(self):
         df = pd.DataFrame(

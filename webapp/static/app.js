@@ -338,9 +338,6 @@ function renderConversations() {
 /* ---------- chat rendering ---------- */
 
 function recipeMini(recipe, variant) {
-  const missing = recipe.missing && recipe.missing.length
-    ? ` · ${recipe.missing.length} missing`
-    : " · nothing missing";
   const cls = variant ? `recipe-mini ${variant}` : "recipe-mini";
   const rank = variant === "version"
     ? `<span class="mini-rank">v${recipe.rank}</span>`
@@ -350,7 +347,7 @@ function recipeMini(recipe, variant) {
       ${rank}
       <span class="mini-name">${esc(recipe.name)}</span>
     </span>
-    <span class="mini-meta">${esc(recipe.time)}${missing}</span>
+    <span class="mini-meta">${esc(recipe.time)} · adapted</span>
     <span class="mini-open">View recipe →</span>
   </button>`;
 }
@@ -370,6 +367,13 @@ function constraintChips(constraints) {
     chips.push(`<span class="chip c-warn">no recipe like that — closest shown</span>`);
   } else if (constraints.match === "partial") {
     chips.push(`<span class="chip c-warn">partial match</span>`);
+  }
+  if (constraints.cookability_tier === 1) {
+    chips.push(`<span class="chip c-diet">cookable now</span>`);
+  } else if (constraints.cookability_tier === 2) {
+    chips.push(`<span class="chip c-warn">minor adaptations</span>`);
+  } else if (constraints.cookability_tier === 3) {
+    chips.push(`<span class="chip c-warn">heavily adapted</span>`);
   }
   if (constraints.diet_fallback) {
     chips.push(`<span class="chip c-warn">no ${esc(constraints.diet)} match — closest shown</span>`);
@@ -438,7 +442,7 @@ function renderMessage(message) {
   }
 
   const answer = message.pending
-    ? esc(message.content)
+    ? esc(message.content || message.status || "")
     : renderMarkdown(message.content || "");
 
   const recipes = recipeBlock(message);
@@ -453,8 +457,8 @@ function renderMessage(message) {
     ? `<div class="answer-error">${esc(message.error)}</div>`
     : "";
 
-  const foot = !message.pending && message.mode
-    ? `<div class="msg-foot">${message.mode === "llm" ? "llama3.2:3b · retrieved context" : "local demo · no LLM"}</div>`
+  const foot = !message.pending && message.mode === "llm"
+    ? `<div class="msg-foot">${esc(message.model || "LLM")} · retrieved context</div>`
     : "";
 
   return `<div class="msg assistant" data-msg-id="${message.id}">
@@ -553,7 +557,7 @@ function setStreaming(value) {
 function updateStreaming(message) {
   const answer = document.querySelector(`[data-msg-id="${message.id}"] .answer`);
   if (!answer) return;
-  answer.textContent = message.content;
+  answer.textContent = message.content || message.status || "";
   scrollToBottom(false);
 }
 
@@ -623,6 +627,7 @@ async function send(raw) {
     constraints: null,
     moreRevealed: false,
     mode: null,
+    validation: null,
     suggestions: [],
   };
   conversation.messages.push(assistant);
@@ -651,7 +656,6 @@ async function send(raw) {
       body: JSON.stringify({
         pantry: conversation.pantry,
         messages: history,
-        mode: "auto",
         k: 3,
         focus_row: state.openRecipe ? state.openRecipe.row : null,
       }),
@@ -664,7 +668,10 @@ async function send(raw) {
         assistant.versions = data.versions || [];
         assistant.constraints = data.constraints || null;
         assistant.mode = data.mode;
+        assistant.model = data.model || null;
+        assistant.status = data.status === "thinking" ? "Thinking through your ingredients..." : "";
         updateMeta(assistant);
+        updateStreaming(assistant);
       },
       token(data) {
         assistant.content += data.text;
@@ -675,6 +682,9 @@ async function send(raw) {
       },
       done(data) {
         assistant.mode = data.mode;
+        assistant.validation = data.validation || null;
+        assistant.providerFallback = data.provider_fallback || null;
+        assistant.model = data.model || assistant.model;
       },
     });
   } catch (error) {
@@ -712,18 +722,14 @@ function findRecipe(row) {
 }
 
 function recipeDetail(recipe) {
-  const ingredientLines = recipe.ingredient_lines && recipe.ingredient_lines.length
-    ? recipe.ingredient_lines
-    : recipe.ingredients || [];
+  const ingredientLines = recipe.matched || [];
   const steps = recipe.instructions && recipe.instructions.length
     ? recipe.instructions
     : recipe.steps || [];
 
-  const missingCount = recipe.missing ? recipe.missing.length : 0;
   const facts = [
     ["Total time", recipe.time || "unknown"],
     ["Servings", recipe.servings || "—"],
-    ["Missing", `${missingCount} ingredient${missingCount === 1 ? "" : "s"}`],
   ];
 
   const ingredientItems = ingredientLines.length
@@ -732,14 +738,17 @@ function recipeDetail(recipe) {
           (line) => `<li><label><input type="checkbox"><span>${esc(line)}</span></label></li>`
         )
         .join("")
-    : `<li><label><span>No ingredient list available.</span></label></li>`;
+    : `<li><label><span>No ingredients from your pantry are used by this closest reference.</span></label></li>`;
 
   const methodItems = steps.length
     ? steps
-        .map(
-          (step, index) =>
-            `<li><span class="step-num">${index + 1}</span><p>${esc(step)}</p></li>`
-        )
+        .map((step, index) => {
+          const text = typeof step === "string" ? step : step.text || "";
+          const provenance = typeof step === "object" && step.source_recipe_id != null
+            ? ` data-source-recipe-id="${esc(step.source_recipe_id)}" data-source-sentence-index="${esc(step.source_sentence_index)}"`
+            : "";
+          return `<li${provenance}><span class="step-num">${index + 1}</span><p>${esc(text)}</p></li>`;
+        })
         .join("")
     : `<li><span class="step-num">1</span><p>No instructions available.</p></li>`;
 
@@ -747,10 +756,6 @@ function recipeDetail(recipe) {
   if (recipe.matched && recipe.matched.length) {
     chips.push(`<div class="chip-row"><b>You have</b>${chipList(recipe.matched, "matched", 8)}</div>`);
   }
-  if (recipe.missing && recipe.missing.length) {
-    chips.push(`<div class="chip-row"><b>Missing</b>${chipList(recipe.missing, "missing", 8)}</div>`);
-  }
-
   return `<article class="recipe-detail">
     <header class="recipe-hero">
       <p class="recipe-kicker">Retrieved recipe · rank ${recipe.rank}</p>
@@ -886,23 +891,21 @@ function renderHealth(health) {
   if (ollama.available && ollama.has_model) {
     chip.classList.add("ok");
     text.textContent = "Ollama ready";
-    pill.innerHTML = `<span class="dot"></span> ${esc(health.llm_model || "llama3.2:3b")}`;
+    pill.innerHTML = `<span class="dot"></span> ${esc(health.llm_model || "Ollama")}`;
     pill.title = "Answers are written by your local Ollama model";
   } else if (ollama.available) {
     chip.classList.add("warn");
     text.textContent = "model missing";
-    pill.innerHTML = `<span class="dot"></span> demo answers`;
+    pill.innerHTML = `<span class="dot"></span> model missing`;
     pill.title = `Ollama is running, but ${health.llm_model || "the model"} is not pulled`;
+    chip.title = pill.title;
   } else {
     chip.classList.add("warn");
-    text.textContent = "demo mode";
-    pill.innerHTML = `<span class="dot"></span> demo answers`;
-    pill.title = "Ollama is offline, so answers come from the local demo";
+    text.textContent = "Ollama unavailable";
+    pill.innerHTML = `<span class="dot"></span> Ollama unavailable`;
+    pill.title = "Ollama is offline; chat answers require a running model";
+    chip.title = pill.title;
   }
-
-  chip.title = ollama.available
-    ? `Ollama at ${ollama.host}`
-    : `Ollama not reachable at ${ollama.host}. Click to re-check.`;
 }
 
 async function loadHealth(force = false) {
