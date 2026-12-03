@@ -15,13 +15,14 @@ Endpoints
     POST /api/chat    streamed answer via Server-Sent Events
 
 The app is read-only with respect to the repository: it reads the artifacts in
-data/processed/ and calls Ollama if it is available.
+data/processed/ and requires Ollama for chat responses.
 """
 
 from __future__ import annotations
 
+import json
+import re
 import sys
-import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -35,11 +36,10 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-import demo  # noqa: E402
 import prompts  # noqa: E402
 import retrieval  # noqa: E402
 from pantry_adapt import (  # noqa: E402
-    build_adapted_card,
+
     get_staples,
     rank_cookability,
     validate_adapted_output,
@@ -65,7 +65,6 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Pinoy Recipe RAG", version="1.0.0", lifespan=lifespan)
 
 Method = Literal["overlap", "bm25", "dense", "hybrid"]
-Mode = Literal["auto", "demo", "llm"]
 
 
 class SearchIn(BaseModel):
@@ -83,7 +82,6 @@ class ChatIn(BaseModel):
     pantry: str = Field(min_length=1, max_length=2000)
     messages: list[ChatTurn] = Field(min_length=1)
     method: Method = "hybrid"
-    mode: Mode = "auto"
     focus_row: int | None = Field(default=None, ge=0)
     k: int = Field(default=retrieval.TOP_K, ge=1, le=10)
     include_pepper: bool = False
@@ -101,34 +99,48 @@ def assets_or_503():
     return assets
 
 
+def _chunk_text(text: str, words: int = 3):
+    tokens = re.findall(r"\S+\s*", text)
+    for start in range(0, len(tokens), words):
+        yield "".join(tokens[start : start + words])
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+class AnswerValidationError(RuntimeError):
+    """Raised when the language model cannot be used for a response."""
+
+
 def generate_validated_answer(
     messages: list[dict],
     card: dict,
     pantry: list[str],
     staples: set[str],
     lookup: dict,
-    fallback: str,
 ) -> tuple[str, str, str | None]:
-    """Generate, validate, retry once, then return the trusted demo fallback."""
+    """Generate an answer, retry once, then return the source-only card."""
     providers = [False]
     if prompts.cloud_configured() and prompts.local_fallback_configured():
         providers.append(True)
     provider_fallback = None
 
     for local_fallback in providers:
+        attempt_messages = messages
         for attempt in range(2):
             try:
                 generated = "".join(
-                    prompts.generate(messages, local_fallback=local_fallback)
+                    prompts.generate(attempt_messages, local_fallback=local_fallback)
                 )
             except prompts.LLMUnavailable:
                 if not local_fallback and len(providers) > 1:
                     provider_fallback = "local"
                     break
-                return fallback, "fell_back", "demo"
+                raise
 
             rendered, shape_valid = prompts.render_adapted_answer(generated, card)
-            passed, _ = validate_adapted_output(
+            passed, violations = validate_adapted_output(
                 rendered,
                 card,
                 pantry,
@@ -138,28 +150,51 @@ def generate_validated_answer(
             if shape_valid and passed:
                 validation = "retried" if attempt else "passed"
                 return rendered, validation, provider_fallback
-        else:
-            return fallback, "fell_back", "demo"
+            if attempt == 0:
+                issues = []
+                if not shape_valid:
+                    issues.append(
+                        f"Output exactly {len(card.get('steps', ()))} numbered steps."
+                    )
+                if violations:
+                    issues.append(
+                        "Remove these invalid ingredient mentions: "
+                        + ", ".join(violations)
+                        + "."
+                    )
+                attempt_messages = [
+                    *messages,
+                    {"role": "assistant", "content": generated},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous response failed recipe-safety validation. "
+                            + " ".join(issues)
+                            + " Return the requested format again. Do not add any "
+                            "ingredient that is not listed in USER_INGREDIENTS, "
+                            "STAPLES, or the fixed adapted card."
+                        ),
+                    },
+                ]
+            else:
+                extractive_card, _ = prompts.render_adapted_answer("", card)
+                return extractive_card, "fell_back_to_card", provider_fallback
 
-    return fallback, "fell_back", "demo"
+    raise AnswerValidationError("No language model provider was available.")
 
 
 def generate_unvalidated_answer(
     messages: list[dict],
-    fallback: str,
 ) -> tuple[str, str | None]:
-    """Keep none-tier wording intact while falling back safely on provider errors."""
+    """Generate an LLM answer, trying the configured local provider if needed."""
     try:
         return "".join(prompts.generate(messages)), None
     except prompts.LLMUnavailable:
         if prompts.cloud_configured() and prompts.local_fallback_configured():
-            try:
-                return "".join(
-                    prompts.generate(messages, local_fallback=True)
-                ), "local"
-            except prompts.LLMUnavailable:
-                return fallback, "demo"
-        return fallback, "demo"
+            return "".join(
+                prompts.generate(messages, local_fallback=True)
+            ), "local"
+        raise
 
 
 @app.get("/api/health")
@@ -219,21 +254,6 @@ def api_chat(body: ChatIn):
     constraints = retrieval.merge_constraints(assets.lookup, pantry_texts)
     pantry_expanded = retrieval.expand_pantry(assets, pantry_canon)
 
-    # A follow-up that adds ingredients or constraints is a pantry update and
-    # deserves a fresh recommendation; other follow-ups are questions about
-    # the current recommendation.
-    updated = is_followup = False
-    last_additions: list[str] = []
-    if len(pantry_texts) > 1:
-        is_followup = True
-        updated = retrieval.pantry_changed(
-            assets.lookup, pantry_texts[:-1], pantry_texts
-        )
-        if updated:
-            prior_canon, _ = retrieval.accumulate_pantry(assets.lookup, pantry_texts[:-1])
-            last_canon, _ = retrieval.parse_query(last_user, assets.lookup)
-            last_additions = [c for c in last_canon if c not in prior_canon]
-
     search_text = retrieval.retrieval_query(body.pantry, last_user, assets.lookup)
 
     # Apply diet, total-time, and dish-type masks before retrieval ranking.
@@ -262,12 +282,11 @@ def api_chat(body: ChatIn):
         restrict_positions=filter_positions,
     )
     hits, constraint_report = retrieval.apply_constraints(assets, hits, pantry_expanded, constraints)
-    # Prefer candidates using pantry ingredients beyond staples, then minimize
-    # missing ingredients and use retrieval score as a later tie-breaker.
-    hits = retrieval.rank_by_pantry_fit(assets, hits, pantry_expanded)[: body.k]
+    # Keep retrieval results fixed; grounding ranks those hits before pantry fit
+    # is used as the final tie-breaker.
+    hits = retrieval.rank_by_pantry_fit(assets, hits, pantry_expanded)
 
-    # Separate the match-quality tier from cookability. Cookability ranking
-    # happens only after retrieval and constraint filtering.
+    # Keep match quality separate from source-grounded cookability ranking.
     strict = detect_strict_pantry(pantry_texts)
     staples = get_staples(
         include_pepper=body.include_pepper,
@@ -282,7 +301,10 @@ def api_chat(body: ChatIn):
         staples=staples,
         allergens=constraints.get("allergens", ()),
         parents=assets.parents,
+        lookup=assets.lookup,
+        user_ingredients=pantry_canon,
     )
+    ranked_cards = ranked_cards[: body.k]
     if ranked_cards:
         hits = [
             (int(item["row"].name), item["score"])
@@ -335,38 +357,11 @@ def api_chat(body: ChatIn):
     adapted_card = None
     cookability_tier = None
     if hits:
-        top_row = assets.df.iloc[hits[0][0]]
-        adapted_card = build_adapted_card(
-            top_row,
-            pantry_expanded,
-            lookup=assets.lookup,
-            staples=staples,
-            allergens=constraints.get("allergens", ()),
-            parents=assets.parents,
-            strict=strict,
-        )
+        adapted_card = ranked_cards[0]["adapted_card"]
         cookability_tier = adapted_card["cookability_tier"]
         constraint_report["cookability_tier"] = cookability_tier
 
     info = prompts.ollama_info()
-    requires_simple_fallback = bool(
-        adapted_card and adapted_card.get("unsupported_steps")
-    )
-    use_llm = body.mode == "llm" or (
-        body.mode == "auto"
-        and (
-            prompts.cloud_configured()
-            or (info["available"] and info["has_model"])
-        )
-    )
-    use_llm = use_llm and not requires_simple_fallback
-    demo_provider_fallback = (
-        "demo"
-        if body.mode == "auto"
-        and not prompts.cloud_configured()
-        and (not info["available"] or not info["has_model"])
-        else None
-    )
     meta = {
         "normalized": pantry_canon,
         "corrections": corrections,
@@ -386,54 +381,7 @@ def api_chat(body: ChatIn):
     }
 
     def stream():
-        if not hits:
-            yield demo.sse("meta", {**meta, "mode": "demo"})
-            if filter_positions is not None and not filter_positions:
-                text = "No recipes pass the selected diet, time, or dish-type filters."
-            elif not pantry_canon:
-                text = "I couldn't identify any pantry ingredients. Try naming ingredients such as tofu, chicken, or tomatoes."
-            else:
-                text = "I couldn't find a recipe matching those ingredients and filters. Try adding an ingredient or relaxing a filter."
-            for piece in demo.chunk_text(text):
-                yield demo.sse("token", {"text": piece})
-                time.sleep(0.012)
-            yield demo.sse("done", {
-                "mode": "demo", "ok": True, "validation": "passed",
-                "provider_fallback": None,
-            })
-            return
-
-        if not use_llm:
-            yield demo.sse("meta", {**meta, "mode": "demo"})
-            if is_followup and not updated:
-                text = demo.demo_followup(
-                    assets, hits, pantry_expanded, last_user, focus_row
-                )
-            else:
-                # A pantry update ("actually i now have pork as well") gets a
-                # fresh recommendation against the accumulated pantry, exactly
-                # like a first turn, and says what was added so the user can
-                # see the update registered.
-                text = demo.demo_answer(
-                    assets, hits, pantry_expanded,
-                    constraints=constraint_report, more_count=more_count,
-                    pantry_additions=last_additions if updated else (),
-                    match_tier=match_quality, unmapped=pantry_unmapped,
-                    strict=strict,
-                    staples=staples,
-                    lookup=assets.lookup,
-                    allergens=constraints.get("allergens", ()),
-                )
-            for piece in demo.chunk_text(text):
-                yield demo.sse("token", {"text": piece})
-                time.sleep(0.012)
-            yield demo.sse("done", {
-                "mode": "demo", "ok": True, "validation": "passed",
-                "provider_fallback": demo_provider_fallback,
-            })
-            return
-
-        yield demo.sse("meta", {**meta, "mode": "llm", "status": "thinking"})
+        yield _sse("meta", {**meta, "mode": "llm", "status": "thinking"})
 
         try:
             messages = prompts.build_chat_messages(
@@ -449,19 +397,6 @@ def api_chat(body: ChatIn):
                 adapted_card=adapted_card if match_quality != "none" else None,
                 staples=sorted(staples),
             )
-            fallback = demo.demo_answer(
-                assets,
-                hits,
-                pantry_expanded,
-                constraints=constraint_report,
-                more_count=more_count,
-                match_tier=match_quality,
-                unmapped=pantry_unmapped,
-                strict=strict,
-                staples=staples,
-                lookup=assets.lookup,
-                allergens=constraints.get("allergens", ()),
-            )
             if adapted_card is not None and match_quality != "none":
                 generated, validation, provider_fallback = generate_validated_answer(
                     messages,
@@ -469,34 +404,27 @@ def api_chat(body: ChatIn):
                     pantry_expanded,
                     staples,
                     assets.lookup,
-                    fallback,
                 )
             else:
                 generated, provider_fallback = generate_unvalidated_answer(
-                    messages,
-                    fallback,
+                    messages
                 )
-                validation = "fell_back" if provider_fallback == "demo" else "passed"
-            for piece in demo.chunk_text(generated):
-                yield demo.sse("token", {"text": piece})
-                time.sleep(0.012)
-        except (prompts.LLMUnavailable, ValueError) as exc:
-            yield demo.sse("error", {"message": str(exc)})
-            yield demo.sse("done", {
-                "mode": "demo", "ok": False, "validation": "fell_back",
-                "provider_fallback": "demo",
+                validation = "passed"
+            for piece in _chunk_text(generated):
+                yield _sse("token", {"text": piece})
+        except (prompts.LLMUnavailable, AnswerValidationError, ValueError) as exc:
+            yield _sse("error", {"message": str(exc)})
+            yield _sse("done", {
+                "mode": "llm", "ok": False, "validation": "failed",
+                "provider_fallback": None,
             })
             return
-        yield demo.sse("done", {
-            "mode": "demo" if provider_fallback == "demo" else "llm",
+        yield _sse("done", {
+            "mode": "llm",
             "ok": True,
             "validation": validation,
             "provider_fallback": provider_fallback,
-            "model": (
-                prompts.llm_model(local_fallback=provider_fallback == "local")
-                if provider_fallback != "demo"
-                else None
-            ),
+            "model": prompts.llm_model(local_fallback=provider_fallback == "local"),
         })
 
     return StreamingResponse(

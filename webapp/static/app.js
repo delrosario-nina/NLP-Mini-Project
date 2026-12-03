@@ -656,7 +656,6 @@ async function send(raw) {
       body: JSON.stringify({
         pantry: conversation.pantry,
         messages: history,
-        mode: "auto",
         k: 3,
         focus_row: state.openRecipe ? state.openRecipe.row : null,
       }),
@@ -743,10 +742,13 @@ function recipeDetail(recipe) {
 
   const methodItems = steps.length
     ? steps
-        .map(
-          (step, index) =>
-            `<li><span class="step-num">${index + 1}</span><p>${esc(step)}</p></li>`
-        )
+        .map((step, index) => {
+          const text = typeof step === "string" ? step : step.text || "";
+          const provenance = typeof step === "object" && step.source_recipe_id != null
+            ? ` data-source-recipe-id="${esc(step.source_recipe_id)}" data-source-sentence-index="${esc(step.source_sentence_index)}"`
+            : "";
+          return `<li${provenance}><span class="step-num">${index + 1}</span><p>${esc(text)}</p></li>`;
+        })
         .join("")
     : `<li><span class="step-num">1</span><p>No instructions available.</p></li>`;
 
@@ -894,18 +896,16 @@ function renderHealth(health) {
   } else if (ollama.available) {
     chip.classList.add("warn");
     text.textContent = "model missing";
-    pill.innerHTML = `<span class="dot"></span> demo answers`;
+    pill.innerHTML = `<span class="dot"></span> model missing`;
     pill.title = `Ollama is running, but ${health.llm_model || "the model"} is not pulled`;
+    chip.title = pill.title;
   } else {
     chip.classList.add("warn");
-    text.textContent = "demo mode";
-    pill.innerHTML = `<span class="dot"></span> demo answers`;
-    pill.title = "Ollama is offline, so answers come from the local demo";
+    text.textContent = "Ollama unavailable";
+    pill.innerHTML = `<span class="dot"></span> Ollama unavailable`;
+    pill.title = "Ollama is offline; chat answers require a running model";
+    chip.title = pill.title;
   }
-
-  chip.title = ollama.available
-    ? `Ollama at ${ollama.host}`
-    : `Ollama not reachable at ${ollama.host}. Click to re-check.`;
 }
 
 async function loadHealth(force = false) {

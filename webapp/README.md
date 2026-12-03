@@ -8,7 +8,6 @@ webapp/
 ├─ app.py                 FastAPI entry point (routes + SSE streaming)
 ├─ retrieval.py           parquet -> assets -> hybrid hits -> recipe cards
 ├─ prompts.py             hits -> fixed-card prompt -> validated answer (Ollama)
-├─ demo.py                deterministic answers + SSE helpers
 ├─ requirements.txt       FastAPI, uvicorn, python-dotenv, retrieval dependencies
 ├─ static/
 │  ├─ index.html
@@ -26,7 +25,7 @@ From the repository root, with `.venv` activated:
 ```powershell
 pip install -r webapp/requirements.txt
 
-# Terminal 1 — only if you have Ollama
+# Terminal 1 — start Ollama if it is not already running
 ollama serve
 
 # Terminal 2
@@ -52,8 +51,11 @@ names. Direct API model names can differ from CLI `:cloud` names, so use the
 returned name as-is. Without `OLLAMA_API_KEY`, the app uses local Ollama at
 `LUTONG_LLM_HOST` (default `http://localhost:11434`) and retains the existing
 local model default. If Cloud fails, configure `OLLAMA_LOCAL_MODEL` and
-optionally `OLLAMA_LOCAL_HOST` for a local fallback; otherwise the app uses its
-deterministic demo answer. `LUTONG_LLM_TIMEOUT` sets the request timeout.
+optionally `OLLAMA_LOCAL_HOST` for a local fallback. If no configured model is
+available, chat returns an error instead of a deterministic answer.
+`LUTONG_LLM_TIMEOUT` sets the request timeout (default: 120 seconds). If a
+generation still exceeds it, the chat reports that timeout and asks you to
+prompt again. Restart the server after changing this setting.
 
 The app reads these local artifacts (already produced by the notebooks):
 
@@ -91,6 +93,15 @@ like notebook 04. The parquet and alias map must exist — run notebooks 01 and
   More appears when the top dish has **other versions** (pork adobo style,
   auto-detected by dish name) or when you click **"Show more recipes"** / ask
   "show me more recipes" in chat.
+- **Source-grounded adaptation** — adapted steps are trimmed from the retrieved
+  recipe's original sentences and retain recipe/sentence provenance. The app
+  does not add generic preparation or cooking steps; when no source sentence
+  cooks the main ingredient, it says so and identifies the closest reference.
+  Raw ingredient lines that do not map, or map to ingredients missing from the
+  cleaned canonical list, are treated as unknown core ingredients, so those
+  recipes cannot be presented as complete matches. This is a conservative
+  runtime guard; alias gaps and noisy raw text can also be flagged. It does not
+  modify the cleaned data, notebooks, or shared alias map.
 - **Recipe cards** — clicking the card opens a rounded modal with pantry-owned
   ingredients and a method reference, without a missing-ingredient shopping list.
 - **Keep chatting while reading** — "Open in side panel" docks the same recipe
@@ -134,45 +145,34 @@ python examples/query_understanding_demo.py "i want a soup, under 30 minutes"
 ```
 
 
-## Answer modes
+## LLM-only chat
 
-The UI always sends `mode: "auto"`, so it works with or without a local model.
+Chat always uses the configured Ollama provider, including follow-up questions
+and cases where retrieval finds no recipe. If the cloud provider fails and a
+local fallback is configured, the app tries that model. If all configured
+providers fail, the SSE response reports an error; it never substitutes a
+deterministic answer. Retrieval (`/api/search`) remains local and does not need
+Ollama.
 
-| Mode | What happens |
-|---|---|
-| **auto** | Uses configured Ollama Cloud or a reachable local model; provider failures fall back to the configured local model, then to the deterministic demo. |
-| **demo** | Deterministic answer built from the retrieved recipes. No model, no network. |
-| **llm** | Attempts the configured provider, then follows the same local/demo fallback path. |
+## Testing without a production model
 
-Retrieval (`/api/search`) never needs Ollama. Only the answer text does. The
-demo path also handles the common follow-ups: fastest option, fewest missing
-ingredients, substitutions, and cooking steps.
+Use the local mock Ollama server to exercise the `ollama.chat` client path:
 
-## Testing without Ollama
+```powershell
+# Terminal 1
+python webapp/tools/mock_ollama.py --port 11435
 
-Two options, both local:
+# Terminal 2
+$env:LUTONG_LLM_HOST = "http://localhost:11435"
+$env:LUTONG_LLM_MODEL = "mock:latest"
+uvicorn app:app --app-dir webapp --reload --port 8000
+```
 
-1. **Let it fall back** — with no Ollama running, the sidebar pill reads
-   **demo mode** and every answer comes from the deterministic path. This
-   exercises the full UI, the SSE stream, multi-turn history, the recipe modal,
-   and the side panel.
-2. **Mock Ollama** — exercises the real `ollama.chat` client path:
-
-   ```powershell
-   # Terminal 1
-   python webapp/tools/mock_ollama.py --port 11435
-
-   # Terminal 2
-   $env:LUTONG_LLM_HOST = "http://localhost:11435"
-   $env:LUTONG_LLM_MODEL = "mock:latest"
-   uvicorn app:app --app-dir webapp --reload --port 8000
-   ```
-
-   The health pill should read **Ollama ready**. The answer is canned by the
-   mock, but the streaming protocol, error handling, and rendering are real.
-   Use `--require-auth --scenario unauthorized`, `--scenario rate_limit`,
-   `--scenario timeout`, or `--scenario bad` to exercise cloud and generation
-   failure handling without contacting Ollama Cloud.
+The health pill should read **Ollama ready**. The answer is canned by the mock,
+but the streaming protocol, error handling, and rendering are real. Use
+`--require-auth --scenario unauthorized`, `--scenario rate_limit`,
+`--scenario timeout`, or `--scenario bad` to exercise cloud and generation
+failure handling without contacting Ollama Cloud.
 
 For a groupmate's local Ollama, set the app-specific `LUTONG_LLM_HOST` to her
 machine's URL. This avoids inheriting the Ollama CLI's `OLLAMA_HOST` setting.
@@ -183,10 +183,9 @@ machine's URL. This avoids inheriting the Ollama CLI's `OLLAMA_HOST` setting.
 |---|---|---|
 | `GET /api/health?fresh=1` | — | assets loaded, recipe count, Ollama host/models (`fresh` skips the 5 s probe cache) |
 | `POST /api/search` | `{query, method, k}` | normalized ingredients + recipe cards |
-| `POST /api/chat` | `{pantry, messages, focus_row?, k?}` | SSE stream: `meta`, `token`, `error`, `done`; `done` includes validation and provider fallback state |
+| `POST /api/chat` | `{pantry, messages, focus_row?, k?}` | LLM-generated SSE stream: `meta`, `token`, `error`, `done` |
 
-`method` is `hybrid`, `overlap`, `bm25`, or `dense` (`/api/search` only). `mode`
-is `auto`, `demo`, or `llm` and is optional on `/api/chat` (defaults to `auto`).
+`method` is `hybrid`, `overlap`, `bm25`, or `dense` (`/api/search` only).
 `messages` is the visible conversation, including the newest user turn; the
 backend swaps the first pantry turn for the retrieval context prompt.
 
@@ -207,7 +206,7 @@ curl.exe -s http://localhost:8000/api/chat `
 | Symptom | Fix |
 |---|---|
 | Pill says **setup needed** | Run notebooks 01 and 02, then restart the app. |
-| Pill says **demo mode** | Ollama is not reachable. Start `ollama serve` and click the pill to re-check, or keep using demo answers. |
+| Pill says **Ollama unavailable** | Start Ollama with `ollama serve`, then click the pill to re-check. |
 | Pill says **model missing** | Check `LUTONG_LLM_MODEL` and use the exact model name returned by the cloud listing script; for local mode, pull the configured local model. |
 | First start is slow | SentenceTransformer + embeddings load once at startup. |
 | Port already in use | Change `--port 8000`. |
@@ -217,6 +216,6 @@ curl.exe -s http://localhost:8000/api/chat `
 - Retrieval algorithms remain in `webapp/retrieval.py`; the BM25, dense, and
   hybrid paths are unchanged.
 - Pantry steps, coverage, upgrades, and validation are built in
-  `src/pantry_adapt.py` and shared by the webapp and manual demo.
+  `src/pantry_adapt.py` and used by the webapp.
 - SSE event names remain `meta`, `token`, `error`, and `done`; answer tokens
   are buffered until generation validation completes.

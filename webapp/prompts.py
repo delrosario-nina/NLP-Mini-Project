@@ -3,7 +3,6 @@
 Split from the original rag.py so each file has one job:
     retrieval.py   parquet -> assets -> hybrid hits -> JSON cards
     prompts.py     hits -> LLM prompt -> streamed answer               (this file)
-    demo.py        hits -> deterministic answer + SSE helpers
 
 The prompt makes the LLM a presenter, not a decider: retrieval + pantry fit
 already chose the [Primary recipe] the interface displays, and the model is
@@ -32,7 +31,7 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv(ROOT / ".env")
 
 DEFAULT_LOCAL_MODEL = "llama3.2:3b"
-LLM_TIMEOUT = float(os.environ.get("LUTONG_LLM_TIMEOUT", "45"))
+LLM_TIMEOUT = float(os.environ.get("LUTONG_LLM_TIMEOUT", "120"))
 SEED = 42
 GIVE_MATCH_HINTS = True
 
@@ -43,11 +42,12 @@ class LLMUnavailable(RuntimeError):
 
 SYSTEM_PROMPT = (
     "You are Lutong Pantry, a Filipino recipe assistant. "
-    "Use only USER_INGREDIENTS plus STAPLES. Retrieved recipes are technique "
-    "references only. Drop missing ingredients and rewrite the method with no "
-    "invented quantities or times. A swap must be genuinely different, commonly "
-    "available, and already owned. Never say buy or get. Never refuse a tiny "
-    "pantry. Reply in the user's language."
+    "Use only USER_INGREDIENTS plus STAPLES. For an adapted card, reword each "
+    "fixed, source-backed step for clarity and in the user's language; do not "
+    "add, remove, combine, split, or reorder steps, ingredients, or cooking "
+    "techniques. Never add quantities or times. A swap must be genuinely "
+    "different, commonly available, and already owned. Never say buy or get. "
+    "Never refuse a tiny pantry. Reply in the user's language."
 )
 TASK_MATCH = (
     "2. Report the matched and missing ingredients exactly as listed in the context for the recommended recipe."
@@ -189,22 +189,27 @@ def _context_prompt(
             for swap in adapted_card.get("pantry_substitutes", ())
         ) or "none"
         fixed_steps = "\n".join(
-            f"{number}. {step}"
+            f"{number}. [source_recipe_id={step['source_recipe_id']}; "
+            f"source_sentence_index={step['source_sentence_index']}] {step['text']}"
             for number, step in enumerate(adapted_card.get("steps", ()), start=1)
         )
         upgrades = adapted_card.get("upgrade_ingredients", ())
+        not_used = adapted_card.get("not_used_ingredients", ())
         base += (
             "\n\nCODE-BUILT ADAPTED CARD:\n"
             f"[NAME] {adapted_card['adapted_name']}\n"
             f"[USE] {', '.join(adapted_card['usable_ingredients']) or 'pantry staples'}\n"
+            f"[NOT_USED] {', '.join(not_used) or 'none'}\n"
             f"[STEPS]\n{fixed_steps}\n"
             f"[CHANGED] {adapted_card['adaptation_note']}\n"
             f"Owned pantry substitutes: {owned_swaps}\n"
             f"Cookability tier: {adapted_card['cookability_tier']}\n"
             "Rewrite only the fixed steps below for clarity and in the user's language. "
-            "Keep exactly the same number of steps and the same ingredients; do not "
-            "plan, add, remove, or rearrange steps. The code controls the name, use list, "
-            "what-changed text, and optional upgrade.\n"
+            "Keep exactly the same number and order of steps, ingredients, and cooking "
+            "techniques. Do not invent, combine, split, remove, or rearrange steps, "
+            "and do not add a cooking action, ingredient, quantity, or time. The code "
+            "controls the name, use list, not-used list, what-changed text, and optional "
+            "upgrade.\n"
             + (
                 "[UPGRADE] Next time, you could add "
                 + ", ".join(upgrades)
@@ -214,7 +219,8 @@ def _context_prompt(
         )
     base += (
         "\n\nFORMAT (for an adapted card):\n"
-        "[NAME] one short dish name\n[USE] repeat the exact use list\n[STEPS]\n"
+        "[NAME] one short dish name\n[USE] repeat the exact use list\n"
+        "[NOT_USED] repeat the exact not-used list\n[STEPS]\n"
         "1. Reword fixed step one\n[CHANGED] repeat the provided explanation\n"
         "[UPGRADE] only if the card provides one. Do not emit any other labels."
     )
@@ -227,7 +233,7 @@ def _context_prompt(
         "a technique reference. Up to 3 references may be used; do not recommend one "
         "as an exact match unless the card says it fits.\n"
         "2. Use only USER_INGREDIENTS plus STAPLES. Never say buy or get.\n"
-        "3. For an adapted card, use exactly its fixed 3-6 steps and same ingredients; "
+        "3. For an adapted card, use exactly its fixed steps and same ingredients; "
         "reword only. Do not invent quantities or times, and preserve diet, allergy, "
         "and time constraints.\n"
         "4. Swaps are allowed only when the card names an owned pantry substitute."
@@ -325,7 +331,15 @@ def build_chat_messages(
     primary_name = (
         version_facts(assets.df.iloc[top_pos], query_canon)["name"] if top_pos is not None else ""
     )
-    match_note = _match_note(match_tier, unknown, primary_name)
+    match_note = (
+        _match_note(match_tier, unknown, primary_name)
+        if hits
+        else (
+            "No recipe matched the user's pantry and selected filters. Do not invent "
+            "a retrieved recipe or imply that one matched. Explain that no match was "
+            "found and respond helpfully to the user's latest question."
+        )
+    )
 
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if not prior:
@@ -373,7 +387,7 @@ def build_chat_messages(
 
 def render_adapted_answer(generated: str, card: dict) -> tuple[str, bool]:
     """Render a model's step rewording with code-owned headings and facts."""
-    expected_steps = list(card.get("steps", ()))
+    expected_steps = [step["text"] for step in card.get("steps", ())]
     marker = re.search(
         r"(?is)\[STEPS\](.*?)(?=\[(?:CHANGED|UPGRADE|NAME|USE)\]|$)",
         generated,
@@ -401,18 +415,16 @@ def render_adapted_answer(generated: str, card: dict) -> tuple[str, bool]:
     shape_valid = len(step_lines) == len(expected_steps) and bool(expected_steps)
     if not shape_valid:
         step_lines = expected_steps
-    else:
-        for index in card.get("trusted_step_indexes", ()):
-            if 0 <= index < len(step_lines):
-                step_lines[index] = expected_steps[index]
 
     lines = [
         str(card.get("adapted_name", "Adapted dish")),
         "",
         "You'll use: " + (", ".join(card.get("usable_ingredients", ())) or "pantry staples"),
-        "",
-        "Steps:",
     ]
+    not_used = card.get("not_used_ingredients", ())
+    if not_used:
+        lines.extend(["", "Not used in this version: " + ", ".join(not_used)])
+    lines.extend(["", "Steps:"])
     lines.extend(f"{number}. {step}" for number, step in enumerate(step_lines, start=1))
     lines.extend(["", "What changed: " + str(card.get("adaptation_note", ""))])
     upgrades = card.get("upgrade_ingredients", ())
@@ -598,7 +610,7 @@ def friendly_llm_error(exc: Exception) -> str:
         return "The Ollama service is temporarily unavailable."
     lowered = f"{type(exc).__name__} {exc}".lower()
     if "timed out" in lowered or "timeout" in lowered:
-        return "The Ollama request timed out."
+        return "The Ollama request timed out. Please prompt again."
     if isinstance(exc, (URLError, ConnectionError)) or any(
         word in lowered for word in ("connect", "connection", "refused", "network")
     ):
