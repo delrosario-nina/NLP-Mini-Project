@@ -38,22 +38,21 @@ class TestNotebookPaths(unittest.TestCase):
         nb = json.loads((ROOT / "notebooks" / "03_retrieval.ipynb").read_text(encoding="utf-8"))
         setup = next(
             "".join(cell["source"]) for cell in nb["cells"]
-            if cell["cell_type"] == "code" and "ingredient_utils.py" in "".join(cell["source"])
+            if cell["cell_type"] == "code" and "retrieval_evaluation.py" in "".join(cell["source"])
         )
         self.assertNotIn('Path.cwd().name == "notebooks"', setup)
-        self.assertIn("start.parents", setup)
-        self.assertIn('"src" / "ingredient_utils.py"', setup)
+        self.assertIn("*Path.cwd().resolve().parents", setup)
+        self.assertIn('"src" / "retrieval_evaluation.py"', setup)
 
-    def test_retrieval_import_cell_can_bootstrap_itself(self):
+    def test_retrieval_imports_the_shared_webapp_implementation(self):
         nb = json.loads((ROOT / "notebooks" / "03_retrieval.ipynb").read_text(encoding="utf-8"))
         import_cell = next(
             "".join(cell["source"]) for cell in nb["cells"]
             if cell["cell_type"] == "code"
-            and "from ingredient_utils import" in "".join(cell["source"])
+            and "import retrieval as production_retrieval" in "".join(cell["source"])
         )
-        self.assertIn("except ModuleNotFoundError:", import_cell)
-        self.assertIn('sys.path.insert(0, str(src))', import_cell)
-        self.assertIn("from ingredient_utils import", import_cell)
+        self.assertIn('str(ROOT / "src")', import_cell)
+        self.assertIn('str(ROOT / "webapp")', import_cell)
 
 
 if __name__ == "__main__":
