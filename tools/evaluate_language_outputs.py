@@ -1,4 +1,4 @@
-"""Capture production RAG answers for a human-rated language evaluation."""
+"""Capture production RAG answers in a language-evaluation CSV."""
 
 from __future__ import annotations
 
@@ -23,12 +23,13 @@ from app import app
 from retrieval_evaluation import generate_synthetic_queries
 
 
-RATING_FIELDS = (
-    "language_fidelity_1_to_5",
-    "recommendation_relevance_1_to_5",
-    "ingredient_grounding_1_to_5",
-    "clarity_and_completeness_1_to_5",
-    "reviewer_notes",
+OUTPUT_FIELDS = (
+    "Prompt",
+    "Retrieval method",
+    "Recipe name retrieved",
+    "Normalized ingredients",
+    "Unmapped ingredients",
+    "Response",
 )
 
 
@@ -55,15 +56,18 @@ def load_completed_queries(output: Path, method: str) -> set[tuple[str, str]]:
     completed = set()
     with output.open("r", newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
-        required = {"language", "query", "method", "answer"}
+        required = {"Prompt", "Retrieval method", "Response"}
         if not required.issubset(reader.fieldnames or ()):
             raise ValueError(
                 f"Cannot resume {output}: expected columns "
                 + ", ".join(sorted(required))
             )
         for row in reader:
-            if row.get("method") == method and row.get("answer", "").strip():
-                completed.add((row["language"], row["query"]))
+            if (
+                row.get("Retrieval method") == method
+                and row.get("Response", "").strip()
+            ):
+                completed.add((method, row["Prompt"]))
     return completed
 
 
@@ -97,7 +101,7 @@ def main() -> None:
         "--output",
         type=Path,
         default=ROOT / "results" / "language_output_evaluation.csv",
-        help="CSV destination for answers and blank human-rating columns",
+        help="CSV destination for prompts, retrieval details, and responses",
     )
     parser.add_argument(
         "--overwrite",
@@ -118,23 +122,6 @@ def main() -> None:
             "or pass --overwrite or --resume"
         )
 
-    fields = [
-        "language",
-        "query",
-        "target_recipe",
-        "recommended_recipe",
-        "method",
-        "model",
-        "provider",
-        "provider_fallback",
-        "match_quality",
-        "validation",
-        "response_time_ms",
-        "normalized_ingredients",
-        "unmapped_terms",
-        "answer",
-        *RATING_FIELDS,
-    ]
     with TestClient(app) as client:
         assets = app.state.assets
         if assets is None:
@@ -158,13 +145,12 @@ def main() -> None:
         failures = []
         succeeded = 0
         with args.output.open(mode, newline="", encoding=encoding) as file:
-            writer = csv.DictWriter(file, fieldnames=fields)
+            writer = csv.DictWriter(file, fieldnames=OUTPUT_FIELDS)
             if mode == "w":
                 writer.writeheader()
             index = 0
             for item in queries:
-                query_key = (item["language"], item["query"])
-                if query_key in completed:
+                if (args.method, item["query"]) in completed:
                     print(
                         f"Skipping completed {item['language']} query.",
                         flush=True,
@@ -232,31 +218,20 @@ def main() -> None:
                     continue
                 recommendations = meta.get("recipes", [])
                 writer.writerow({
-                    "language": item["language"],
-                    "query": item["query"],
-                    "target_recipe": item["target_name"],
-                    "recommended_recipe": (
+                    "Prompt": item["query"],
+                    "Retrieval method": args.method,
+                    "Recipe name retrieved": (
                         recommendations[0].get("name", "")
                         if recommendations
                         else ""
                     ),
-                    "method": args.method,
-                    "model": done.get("model") or meta.get("model") or "",
-                    "provider": meta.get("provider", ""),
-                    "provider_fallback": done.get("provider_fallback", ""),
-                    "match_quality": meta.get("match_quality", ""),
-                    "validation": done.get("validation", ""),
-                    "response_time_ms": round(response_time_ms, 2),
-                    "normalized_ingredients": json.dumps(
-                        meta.get("normalized", []),
-                        ensure_ascii=False,
+                    "Normalized ingredients": "; ".join(
+                        meta.get("normalized", [])
                     ),
-                    "unmapped_terms": json.dumps(
-                        meta.get("unmapped", []),
-                        ensure_ascii=False,
+                    "Unmapped ingredients": "; ".join(
+                        meta.get("unmapped", [])
                     ),
-                    "answer": answer,
-                    **{field: "" for field in RATING_FIELDS},
+                    "Response": answer,
                 })
                 file.flush()
                 succeeded += 1
