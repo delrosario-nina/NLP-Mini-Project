@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import random
-import re
 from pathlib import Path
 import sys
+import time
 from typing import Iterable
 
 import pandas as pd
@@ -78,8 +78,12 @@ def generate_synthetic_queries(
     query_fraction_range: tuple[float, float] = (0.60, 0.80),
     typo_rate: float = 0.20,
     seed: int = 42,
+    max_visible_ingredients: int | None = None,
 ) -> list[dict]:
-    """Generate reproducible English, Tagalog, and Taglish pantry queries."""
+    """Generate reproducible pantry queries; max_queries is total across languages."""
+    if max_visible_ingredients is not None and max_visible_ingredients < 1:
+        raise ValueError("max_visible_ingredients must be at least 1")
+
     rng = random.Random(seed)
     eligible = []
     for position, (_, row) in enumerate(assets.df.iterrows()):
@@ -101,8 +105,11 @@ def generate_synthetic_queries(
     for index, (position, ingredients, row) in enumerate(selected):
         language = languages[index % len(languages)]
         fraction = rng.uniform(*query_fraction_range)
+        ingredient_limit = len(ingredients) - 1
+        if max_visible_ingredients is not None:
+            ingredient_limit = min(ingredient_limit, max_visible_ingredients)
         count = min(
-            len(ingredients) - 1,
+            ingredient_limit,
             max(1, round(len(ingredients) * fraction)),
         )
         visible = rng.sample(ingredients, count)
@@ -182,6 +189,52 @@ def dish_relevance_ids(
     return {assets.df.iloc[position]["recipe_id"] for position in positions}
 
 
+def evaluate_query_preprocessing(
+    assets,
+    max_queries: int = 300,
+    seed: int = 42,
+    typo_rate: float = 0.20,
+) -> pd.DataFrame:
+    """Measure query normalization against generated known ingredients per language."""
+    queries = generate_synthetic_queries(
+        assets,
+        max_queries=max_queries,
+        typo_rate=typo_rate,
+        seed=seed,
+    )
+    rows = []
+    for item in queries:
+        expected = set(item["visible_ingredients"])
+        predicted, _ = production_retrieval.parse_query(item["query"], assets.lookup)
+        predicted = set(predicted)
+        correct = len(expected & predicted)
+        precision = correct / len(predicted) if predicted else 0.0
+        recall = correct / len(expected) if expected else 0.0
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if precision + recall
+            else 0.0
+        )
+        rows.append({
+            "language": item["language"],
+            "ingredient_precision": precision,
+            "ingredient_recall": recall,
+            "ingredient_f1": f1,
+            "exact_ingredient_match": float(expected == predicted),
+        })
+
+    frame = pd.DataFrame(rows)
+    if frame.empty:
+        return frame
+    return frame.groupby("language", as_index=False).agg(
+        query_count=("ingredient_f1", "count"),
+        ingredient_precision=("ingredient_precision", "mean"),
+        ingredient_recall=("ingredient_recall", "mean"),
+        ingredient_f1=("ingredient_f1", "mean"),
+        exact_ingredient_match_rate=("exact_ingredient_match", "mean"),
+    )
+
+
 def evaluate_retrieval(
     assets,
     max_queries: int = 30,
@@ -190,7 +243,7 @@ def evaluate_retrieval(
     methods: Iterable[str] = ("overlap", "bm25", "dense", "hybrid"),
     apply_constraints: bool = True,
 ) -> pd.DataFrame:
-    """Evaluate the exact webapp retrieval implementation by language and method."""
+    """Evaluate production retrieval by language and method on shared queries."""
     rows = []
     queries = generate_synthetic_queries(
         assets,
@@ -215,6 +268,7 @@ def evaluate_retrieval(
                 )
                 filter_positions = production_retrieval.mask_positions(mask)
 
+            started = time.perf_counter()
             hits, _, _ = production_retrieval.search(
                 assets,
                 item["query"],
@@ -222,6 +276,7 @@ def evaluate_retrieval(
                 k=top_k,
                 restrict_positions=filter_positions,
             )
+            latency_ms = (time.perf_counter() - started) * 1000
             ranked_ids = [
                 assets.df.iloc[position]["recipe_id"]
                 for position, _ in hits
@@ -237,6 +292,10 @@ def evaluate_retrieval(
                 "retriever": method,
                 "target_name": item["target_name"],
                 "query": item["query"],
+                "target_hit_at_k": float(
+                    item["target_recipe_id"] in ranked_ids[:top_k]
+                ),
+                "latency_ms": latency_ms,
                 **metrics,
             })
 
@@ -246,10 +305,14 @@ def evaluate_retrieval(
     return frame.groupby(
         ["language", "retriever"],
         as_index=False,
-    ).agg({
-        "query": "count",
-        "precision_at_k": "mean",
-        "recall_at_k": "mean",
-        "mrr_at_k": "mean",
-        "ndcg_at_k": "mean",
-    }).rename(columns={"query": "query_count"})
+    ).agg(
+        query_count=("query", "count"),
+        target_hit_rate_at_k=("target_hit_at_k", "mean"),
+        hit_rate_at_k=("hit_rate_at_k", "mean"),
+        precision_at_k=("precision_at_k", "mean"),
+        recall_at_k=("recall_at_k", "mean"),
+        mrr_at_k=("mrr_at_k", "mean"),
+        ndcg_at_k=("ndcg_at_k", "mean"),
+        mean_latency_ms=("latency_ms", "mean"),
+        median_latency_ms=("latency_ms", "median"),
+    )
