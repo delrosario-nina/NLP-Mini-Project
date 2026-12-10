@@ -38,6 +38,7 @@ def ranking_metrics(
     return {
         "precision_at_k": precision,
         "recall_at_k": recall,
+        "hit_rate_at_k": float(bool(relevant_ranks)),
         "mrr_at_k": reciprocal_rank,
         "ndcg_at_k": dcg / ideal_dcg,
     }

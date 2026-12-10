@@ -23,8 +23,14 @@ class TestRankingMetrics(unittest.TestCase):
 
         self.assertEqual(metrics["precision_at_k"], 0)
         self.assertEqual(metrics["recall_at_k"], 0)
+        self.assertEqual(metrics["hit_rate_at_k"], 0)
         self.assertEqual(metrics["mrr_at_k"], 0)
         self.assertEqual(metrics["ndcg_at_k"], 0)
+
+    def test_hit_rate_is_one_when_any_relevant_recipe_is_retrieved(self):
+        metrics = ranking_metrics({"recipe-1", "recipe-2"}, ["recipe-2"], k=5)
+
+        self.assertEqual(metrics["hit_rate_at_k"], 1)
 
     def test_invalid_cutoff_and_empty_relevance_are_rejected(self):
         with self.assertRaises(ValueError):

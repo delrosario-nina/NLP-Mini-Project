@@ -1,0 +1,91 @@
+﻿language,query,target_recipe,recommended_recipe,method,model,provider,provider_fallback,match_quality,validation,response_time_ms,normalized_ingredients,unmapped_terms,answer,language_fidelity_1_to_5,recommendation_relevance_1_to_5,ingredient_grounding_1_to_5,clarity_and_completeness_1_to_5,reviewer_notes
+English,"I have cooking oil, egg, beef, 50 mins",Beef Hamburger,Shared Recipe: Tortang Talong with Giniling,hybrid,llama3.2:3b,local,,match,fell_back_to_card,89602.3,"[""cooking oil"", ""egg"", ""beef""]",[],"Adapted Shared Recipe: Tortang Talong with Giniling
+
+You'll use: beef, cooking oil, egg, salt
+
+Steps:
+1. Crack the eggs (2 or 3 at a time) and place in a bowl.Add salt and beat the eggs.
+2. In a pan, add heat cooking oil cloves.
+3. Add ground beef and let it simmer on medium heat until its done.
+4. Stir occasionally.
+5. Set aside.
+6. Heat a pan and pour cooking oil.
+7. On medium heat, put 1/4 of the beaten eggs in the pan and on top.
+8. Add the ground beef on top, flatten so its compact and pour the rest of the beaten eggs.
+9. Let it fry for 2-3 mins.
+10. Put on a plate and serve hot.
+
+What changed: Heavily adapted: source steps do not cover mato; no steps are invented.
+
+Next time, you could add garlic, mato, onion.",,,,,
+Tagalog,"May pork belly, sibuyas, manok, tomato sauce ako, 135 minuto",Inihaw na Pinoy Paella,Calderetang Baboy,hybrid,llama3.2:3b,local,,match,fell_back_to_card,307738.26,"[""pork_belly"", ""onion"", ""chicken"", ""tomato sauce""]",[],"Calderetang Baboy (simplified)
+
+You'll use: cooking oil, onion, pork, pork belly, salt, tomato sauce, water
+
+Not used in this version: chicken
+
+Steps:
+1. Heat oil in a pan.
+2. Once the oil becomes hot.
+3. This should take around 2 to 3 minutes.
+4. Set aside.
+5. Remove excess oil from the pan.
+6. Saute onion.
+7. Continue to cook until the onion becomes soft.
+8. Add the pork belly slices into the pan.
+9. Cook until the pork turns light brown.
+10. Pour tomato sauce into the pan.
+11. Stir.
+12. Add water.
+13. Let boil.
+14. Cover and cook in low heat for 45 to 60 minutes.
+15. Stir until well blended.
+16. Stir.
+17. Continue to cook in medium heat until the sauce reduces to half.
+18. Season with salt.
+19. Stir and cook for 3 to 4 minutes.
+20. Transfer to a serving plate.
+21. Serve!
+22. Share and enjoy!
+
+What changed: This version skips bell pepper, black pepper, carrot, garlic, liver spread, potato, and tomato from the reference recipe; it's now Calderetang Baboy (simplified).
+
+Next time, you could add bell pepper, black pepper, carrot, garlic, liver spread, potato, tomato.",,,,,
+Taglish,"May salt, garlic, pork, vegeetable oil ako, 145 mins",Spicy Crispy Pata,Salt and Pepper Pork Chops (Pritong Porkchop na may Asin at Paminta),hybrid,llama3.2:3b,local,,match,fell_back_to_card,390804.34,"[""salt"", ""garlic"", ""pork""]","[""vegeetable"", ""oil""]","Adapted Salt and Pepper Pork Chops (Pritong Porkchop na may Asin at Paminta)
+
+You'll use: cooking oil, garlic, pork, salt, water
+
+Steps:
+1. Take the pork chops out of the refrigerator 30 minutes before cooking to reach room temperature (Ilabas ang pork chop 30 minuto bago lutuin).
+2. While waiting, mince one whole head of garlic, thinly slice two.
+3. Clean your pork chops thoroughly and pat them completely dry with paper towels (Linisin at patuyuing mabuti ang pork chop gamit ang paper towel).
+4. Using a sharp knife, score the fatty edges of each pork chop in several places to prevent curling during cooking.
+5. In a large bowl, whisk one white with half a teaspoon of salt until it becomes frothy.
+6. Place your pork chops in this mixture.
+7. Cover the bowl with plastic wrap and refrigerate for exactly 30 minutes (Takpan ng plastic wrap at ilagay sa ref ng eksaktong 30 minuto).
+8. Pour enough cooking oil into a deep, heavy-bottomed pan or wok to reach a depth of about 3 inches (Maglagay ng sapat na mantika sa kawali, mga 3 pulgada ang lalim).
+9. Heat the oil to exactly 350F/175C (Initin ang mantika hanggang umabot sa 350F/175C).
+10. If you don't have a thermometer, test the oil by dropping a small piece of coating - it should sizzle immediately and rise to the surface (Kung walang termometro, subukan ang init sa pamamagitan ng paghulog ng kaunting coating - dapat mag-sizzle agad at lumutang).
+11. Remove the pork chops from the refrigerator.
+12. Take each pork chop, shaking off any excess.
+13. Place the coated pork chops on a clean plate.
+14. Carefully lower each pork chop into the hot oil.
+15. Cook for 5-7 minutes, turning once halfway through, until golden brown and crispy (Iprito ng 5-7 minuto, baliktarin isang beses, hanggang maging gintong-brown at malutong).
+16. The internal temperature should reach 145F/63C (Ang loob ng karne ay dapat umabot sa 145F/63C).
+17. Don't overcrowd the pan - cook in batches if necessary (Kung kailangan ay magluto ng paisa-isa).
+18. Transfer the fried pork chops to a wire rack to drain excess oil (Ilipat sa parilya para tumulo ang sobrang mantika).
+19. Keep them warm while you prepare the aromatics (Panatilihing mainit habang inihahanda ang mga pampalasa).
+20. Heat 2 tablespoons of oil in a clean wok or large pan over medium-high heat (Mag-init ng 2 kutsarang mantika sa malinis na kawali).
+21. Add the minced garlic and stir-fry until fragrant but not brown (Igisa ang tinadtad na bawang hanggang mabango ngunit hindi kulay brown), about 30 seconds.
+22. Return all the fried pork chops to the pan.
+23. Sprinkle with the remaining teaspoon of salt.
+24. Toss everything together quickly just until the pork chops are evenly coated with the aromatics (Haluin ng mabilis hanggang mabalutan ng pampalasa ang pork chop).
+25. Transfer immediately to a serving plate (Ilipat agad sa serving plate).
+26. For best results when storing, let the pork chops cool completely (Palamigin mabuti), then place in an airtight container.
+27. They will keep in the refrigerator for up to 3 days (Tatagal ng hanggang 3 araw sa ref).
+28. To reheat, place in a 350F/175C oven with a small splash of water until hot and crispy (Initin sa 350F/175C na oven na may kaunting tubig hanggang uminit at maging malutong muli).
+29. Avoid using the microwave as this will make the coating soggy (Iwasang gamitin ang microwave dahil magiging malata ang balat).
+
+What changed: Heavily adapted: source steps do not cover jalapeos; no steps are invented.
+
+Next time, you could add black pepper, cornstarch, jalapeos, onion, spring onion.",,,,,
